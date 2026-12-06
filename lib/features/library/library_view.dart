@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import '../../core/theme/kyomi_brand_mark.dart';
 import '../../core/theme/kyomi_theme.dart';
 import '../player/video_player_screen.dart';
 import 'library_repository.dart';
@@ -296,34 +297,15 @@ class LibraryViewState extends State<LibraryView> {
         titleSpacing: isWide ? 24 : 16,
         title: Row(
           children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFF231D3F), Color(0xFF16192B)],
-                ),
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(color: const Color(0x44A78BFA)),
-              ),
-              child: const Text(
-                '興味',
-                style: TextStyle(
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.5,
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            const Flexible(
-              child: Text(
-                'Kyomi',
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 19),
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: KyomiBrandMark(showWordmark: screenW >= 360),
               ),
             ),
             if (isWide) ...[
-              const SizedBox(width: 8),
+              const SizedBox(width: 10),
               const Text(
                 'ライブラリ',
                 style: TextStyle(
@@ -856,22 +838,7 @@ class LibraryViewState extends State<LibraryView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 84,
-                height: 84,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF231D3F), Color(0xFF131626)],
-                  ),
-                  borderRadius: BorderRadius.circular(22),
-                  border: Border.all(color: const Color(0x44A78BFA)),
-                ),
-                child: const Text(
-                  '興味',
-                  style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
-                ),
-              ),
+              const KyomiBrandMark(compact: true, compactSize: 84),
               const SizedBox(height: 20),
               const Text(
                 'Your Anime Library is Empty',

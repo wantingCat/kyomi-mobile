@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,6 +10,7 @@ import 'package:shelf/shelf.dart' as shelf;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kyomi/core/db/app_database.dart';
+import 'package:kyomi/core/theme/kyomi_brand_mark.dart';
 import 'package:kyomi/features/dictionary/deinflector.dart';
 import 'package:kyomi/features/dictionary/pitch_accent_widget.dart';
 import 'package:kyomi/features/dictionary/yomitan_importer.dart';
@@ -1013,6 +1015,32 @@ Language: ja
       expect(savedMutations.first['progress'], 12);
       expect(savedMutations.first['status'], 'COMPLETED');
       expect(await AniListSyncService.pendingQueueCount(), 0);
+    });
+  });
+
+  group('KyomiBrandMark UI Lockup', () {
+    testWidgets('renders full C1 lockup and compact 48x48 rail mark without overflow', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                KyomiBrandMark(compact: false),
+                SizedBox(
+                  width: 86,
+                  child: Center(child: KyomiBrandMark(compact: true)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('「'), findsOneWidget);
+      expect(find.text('興味'), findsOneWidget);
+      expect(find.text('」'), findsOneWidget);
+      expect(find.text('KYOMI'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 }

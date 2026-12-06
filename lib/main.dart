@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'core/theme/kyomi_brand_mark.dart';
 import 'core/theme/kyomi_theme.dart';
 import 'features/dictionary/dictionaries_settings_view.dart';
 import 'features/library/library_view.dart';
@@ -116,26 +117,9 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
               onDestinationSelected: _selectTab,
               labelType: NavigationRailLabelType.all,
               minWidth: 86,
-              leading: Padding(
-                padding: const EdgeInsets.only(top: 16, bottom: 20),
-                child: Container(
-                  width: 48,
-                  height: 48,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: KyomiColors.bgElevated,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: KyomiColors.borderSubtle),
-                  ),
-                  child: const Text(
-                    '興味',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ),
+              leading: const Padding(
+                padding: EdgeInsets.only(top: 16, bottom: 20),
+                child: KyomiBrandMark(compact: true),
               ),
               destinations: const [
                 NavigationRailDestination(
