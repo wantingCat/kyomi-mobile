@@ -8,6 +8,29 @@ import 'anilist_sync_service.dart';
 import 'episode_matcher.dart';
 import 'series_metadata_service.dart';
 
+class PlaybackSettings {
+  final int thresholdPercent;
+  final bool resume;
+  const PlaybackSettings({this.thresholdPercent = 85, this.resume = true});
+
+  static Future<PlaybackSettings> load(DatabaseExecutor db) async {
+    final rows = await db.query('playback_settings', limit: 1);
+    if (rows.isEmpty) return const PlaybackSettings();
+    return PlaybackSettings(
+      thresholdPercent: rows.first['threshold'] as int,
+      resume: rows.first['resume'] == 1,
+    );
+  }
+
+  bool completed(int position, int duration) =>
+      duration > 0 && position * 100 >= duration * thresholdPercent;
+
+  int resumePoint(int position, int duration) =>
+      resume && position > 15000 && !completed(position, duration)
+          ? position - 3000
+          : 0;
+}
+
 class EpisodeItem {
   final String videoPath;
   final String seriesName;
@@ -18,6 +41,7 @@ class EpisodeItem {
   final int fileSizeBytes;
   final String? primarySubtitlePath;
   final String? secondarySubtitlePath;
+  final PlaybackSettings playback;
   final int watchedPositionMs;
   final int totalDurationMs;
   final int subtitleOffsetMs;
@@ -33,6 +57,7 @@ class EpisodeItem {
     required this.fileSizeBytes,
     this.primarySubtitlePath,
     this.secondarySubtitlePath,
+    this.playback = const PlaybackSettings(),
     this.watchedPositionMs = 0,
     this.totalDurationMs = 0,
     this.subtitleOffsetMs = 0,
@@ -44,7 +69,8 @@ class EpisodeItem {
     return (watchedPositionMs / totalDurationMs).clamp(0.0, 1.0);
   }
 
-  bool get isCompleted => progressFraction >= 0.88;
+  bool get isCompleted => playback.completed(watchedPositionMs, totalDurationMs);
+  int get resumePointMs => playback.resumePoint(watchedPositionMs, totalDurationMs);
 
   bool get hasExternalSubtitle =>
       primarySubtitlePath != null && primarySubtitlePath!.isNotEmpty;
@@ -193,6 +219,7 @@ class LibraryRepository {
     await _migrateLooseDocumentsFiles(root);
 
     final db = await AppDatabase.instance();
+    final playback = await PlaybackSettings.load(db);
     final progressRows = await db.query('watch_progress');
     final exactProgressMap = <String, Map<String, Object?>>{};
     final relProgressMap = <String, Map<String, Object?>>{};
@@ -282,7 +309,7 @@ class LibraryRepository {
         final relKey = _relativeMediaKey(seriesName, vFile.path);
         activeRelKeys.add(relKey);
 
-        final matched = EpisodeMatcher.matchSubtitlesForVideo(vFile.path, subs);
+        final matched = EpisodeMatcher.matchSubtitlesForVideo(vFile.path, subs, singleVideo: videos.length == 1);
         final prog = exactProgressMap[vFile.path] ?? relProgressMap[relKey];
 
         final manualSub = prog?['external_sub_path'] as String?;
@@ -313,6 +340,7 @@ class LibraryRepository {
           fileSizeBytes: size,
           primarySubtitlePath: validManualSub ?? matched.primarySubtitle,
           secondarySubtitlePath: matched.secondarySubtitle,
+          playback: playback,
           watchedPositionMs: (prog?['position_ms'] as int?) ?? 0,
           totalDurationMs: (prog?['duration_ms'] as int?) ?? 0,
           subtitleOffsetMs: (prog?['subtitle_offset_ms'] as int?) ?? 0,
@@ -398,6 +426,58 @@ class LibraryRepository {
     }
   }
 
+  static Future<int> _storeProgress(
+    Transaction txn,
+    String videoPath,
+    int positionMs,
+    int durationMs,
+    int updatedAt, {
+    int? subtitleOffsetMs,
+    String? externalSubPath,
+    bool clearExternalSub = false,
+    bool remote = false,
+  }) async {
+    final seriesName = p.basename(p.dirname(videoPath));
+    final targetRelKey = _relativeMediaKey(seriesName, videoPath);
+
+    Map<String, Object?>? prev;
+    final allRows = await txn.query('watch_progress');
+    for (final r in allRows) {
+      final vp = r['video_path'] as String;
+      if (vp == videoPath ||
+          _relativeMediaKey(p.basename(p.dirname(vp)), vp) == targetRelKey) {
+        if (remote && updatedAt <= (r['updated_at'] as int)) return -1;
+        prev = r;
+        if (vp != videoPath) {
+          await txn.delete('watch_progress', where: 'video_path = ?', whereArgs: [vp]);
+        }
+        break;
+      }
+    }
+
+    final effectiveDuration = durationMs > 0
+        ? durationMs
+        : ((prev?['duration_ms'] as int?) ?? 0);
+
+    await txn.insert(
+      'watch_progress',
+      {
+        'video_path': videoPath,
+        'position_ms': positionMs,
+        'duration_ms': effectiveDuration,
+        'subtitle_offset_ms': subtitleOffsetMs ??
+            ((prev?['subtitle_offset_ms'] as int?) ?? 0),
+        'external_sub_path': clearExternalSub
+            ? null
+            : (externalSubPath ?? (prev?['external_sub_path'] as String?)),
+        'updated_at': updatedAt,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+
+    return effectiveDuration;
+  }
+
   static Future<void> saveWatchProgress({
     required String videoPath,
     required int positionMs,
@@ -409,42 +489,13 @@ class LibraryRepository {
     bool triggerAniListScrobble = true,
   }) async {
     final db = await AppDatabase.instance();
-    final seriesName = p.basename(p.dirname(videoPath));
-    final targetRelKey = _relativeMediaKey(seriesName, videoPath);
-
-    Map<String, Object?>? prev;
-    final allRows = await db.query('watch_progress');
-    for (final r in allRows) {
-      final vp = r['video_path'] as String;
-      if (vp == videoPath ||
-          _relativeMediaKey(p.basename(p.dirname(vp)), vp) == targetRelKey) {
-        prev = r;
-        if (vp != videoPath) {
-          await db.delete('watch_progress', where: 'video_path = ?', whereArgs: [vp]);
-        }
-        break;
-      }
-    }
-
-    final effectiveDuration = durationMs > 0
-        ? durationMs
-        : ((prev?['duration_ms'] as int?) ?? 0);
-
-    await db.insert(
-      'watch_progress',
-      {
-        'video_path': videoPath,
-        'position_ms': positionMs,
-        'duration_ms': effectiveDuration,
-        'subtitle_offset_ms': subtitleOffsetMs ??
-            ((prev?['subtitle_offset_ms'] as int?) ?? 0),
-        'external_sub_path': clearExternalSub
-            ? null
-            : (externalSubPath ?? (prev?['external_sub_path'] as String?)),
-        'updated_at': updatedAtMs ?? DateTime.now().millisecondsSinceEpoch,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    final effectiveDuration = await db.transaction((txn) async {
+      return _storeProgress(txn, videoPath, positionMs, durationMs,
+          updatedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+          subtitleOffsetMs: subtitleOffsetMs,
+          externalSubPath: externalSubPath,
+          clearExternalSub: clearExternalSub);
+    });
 
     if (triggerAniListScrobble) {
       unawaited(
@@ -471,9 +522,8 @@ class LibraryRepository {
     final targetStem =
         EpisodeMatcher.baseStemWithoutTrackSuffixes(uploadedFileName).toLowerCase();
     final targetEp = EpisodeMatcher.extractEpisodeNumber(uploadedFileName);
-    final isEnglishUpload = RegExp(
-      r'(^|[._\-\s])(en|eng|english)([._\-\s]|$)',
-    ).hasMatch(uploadedLower);
+    final language = EpisodeMatcher.subtitleLanguage(uploadedFileName);
+    if (language != null && language != 'ja') return;
 
     final matchingVideoPaths = <String>[];
 
@@ -482,31 +532,19 @@ class LibraryRepository {
       final baseName = p.basename(entity.path);
       final lowerName = baseName.toLowerCase();
 
-      if (EpisodeMatcher.isSubtitleFile(entity.path) &&
-          lowerName != uploadedLower &&
-          !isEnglishUpload) {
+      if (EpisodeMatcher.isSubtitleFile(entity.path) && lowerName != uploadedLower) {
         final otherStem =
             EpisodeMatcher.baseStemWithoutTrackSuffixes(baseName).toLowerCase();
-        final otherIsEnglish = RegExp(
-          r'(^|[._\-\s])(en|eng|english)([._\-\s]|$)',
-        ).hasMatch(lowerName);
-
-        if (otherStem == targetStem && !otherIsEnglish) {
-          final isStaleRetimed = lowerName.endsWith('.retimed.srt');
-          final isDifferentExtSidecar =
-              p.extension(lowerName) != p.extension(uploadedLower) ||
-              lowerName != uploadedLower;
-          if (isStaleRetimed || isDifferentExtSidecar) {
-            try {
-              await entity.delete();
-            } catch (_) {}
-          }
+        final otherLanguage = EpisodeMatcher.subtitleLanguage(baseName);
+        if (otherStem == targetStem && otherLanguage == 'ja') {
+          await entity.delete();
         }
       } else if (EpisodeMatcher.isVideoFile(entity.path)) {
         final vStem = p.basenameWithoutExtension(baseName).toLowerCase();
         final vEp = EpisodeMatcher.extractEpisodeNumber(baseName);
         if (vStem == targetStem ||
-            (targetEp != null && vEp != null && (targetEp - vEp).abs() < 0.001)) {
+            (targetEp != null && vEp != null &&
+             EpisodeMatcher.compatibleEpisodes(baseName, uploadedFileName))) {
           matchingVideoPaths.add(entity.path);
         }
       }
@@ -541,11 +579,11 @@ class LibraryRepository {
   /// matching `(anilistId, episodeNumber)` first, then `(seriesName, videoName)` /
   /// `(seriesName, episodeNumber)`, while preserving `external_sub_path` and `subtitle_offset_ms`.
   static Future<int> syncWatchProgressFromRemote(
-    List<Map<String, dynamic>> items,
-  ) async {
-    if (items.isEmpty) return 0;
+    List<Map<String, dynamic>> items, {
+    PlaybackSettings? playback,
+  }) async {
+    if (items.isEmpty && playback == null) return 0;
     final lib = await scanLibrary();
-    if (lib.seriesList.isEmpty) return 0;
 
     int updatedCount = 0;
 
@@ -569,11 +607,17 @@ class LibraryRepository {
         }
       }
 
+      // Names can repeat between seasons. Only fall back when IDs do not conflict.
+      final candidates = lib.seriesList.where((series) {
+        final local = series.metadata?.anilistId;
+        return anilistId == null || anilistId <= 0 ||
+            local == null || local <= 0 || local == anilistId;
+      });
       // 2. Match by (seriesName, videoName)
       final sLower = seriesName.toLowerCase();
       final vLower = videoName.toLowerCase();
       if (sLower.isNotEmpty && vLower.isNotEmpty) {
-        for (final s in lib.seriesList) {
+        for (final s in candidates) {
           if (s.name.toLowerCase() == sLower ||
               s.displayTitle.toLowerCase() == sLower) {
             for (final ep in s.episodes) {
@@ -587,7 +631,7 @@ class LibraryRepository {
 
       // 3. Match by (seriesName, episodeNumber)
       if (sLower.isNotEmpty && epNum != null) {
-        for (final s in lib.seriesList) {
+        for (final s in candidates) {
           if (s.name.toLowerCase() == sLower ||
               s.displayTitle.toLowerCase() == sLower) {
             for (final ep in s.episodes) {
@@ -603,46 +647,56 @@ class LibraryRepository {
       return null;
     }
 
-    for (final raw in items) {
-      final anilistId = (raw['anilistId'] as num?)?.toInt();
-      final epNum = (raw['episodeNumber'] as num?)?.toDouble();
-      final seriesName = (raw['seriesName']?.toString() ?? '').trim();
-      final videoName = (raw['videoName']?.toString() ?? '').trim();
-      final incomingPos = (raw['positionMs'] as num?)?.toInt() ?? 0;
-      final incomingDur = (raw['durationMs'] as num?)?.toInt() ?? 0;
-      final incomingCompleted = raw['completed'] == true;
-      final incomingUpdatedAt = (raw['updatedAt'] as num?)?.toInt() ?? 0;
-      if (incomingUpdatedAt <= 0) continue;
-
-      final localEp = findMatchingEpisode(
-        anilistId: anilistId,
-        epNum: epNum,
-        seriesName: seriesName,
-        videoName: videoName,
-      );
-      if (localEp == null) continue;
-
-      final localUpdatedAt = localEp.lastWatchedAt?.millisecondsSinceEpoch ?? 0;
-      if (incomingUpdatedAt <= localUpdatedAt) continue;
-
-      int effDur = incomingDur > 0 ? incomingDur : localEp.totalDurationMs;
-      int effPos = incomingPos;
-      if (incomingCompleted && effPos <= 0 && effDur <= 0) {
-        effDur = 1;
-        effPos = 1;
-      } else if (incomingCompleted && effDur > 0 && effPos < (effDur * 0.90).round()) {
-        effPos = effDur;
+    final db = await AppDatabase.instance();
+    await db.transaction((txn) async {
+      if (playback != null) {
+        await txn.insert('playback_settings', {
+          'id': 1,
+          'threshold': playback.thresholdPercent,
+          'resume': playback.resume ? 1 : 0,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
+      for (final raw in items) {
+        final anilistId = (raw['anilistId'] as num?)?.toInt();
+        final epNum = (raw['episodeNumber'] as num?)?.toDouble();
+        final seriesName = (raw['seriesName']?.toString() ?? '').trim();
+        final videoName = (raw['videoName']?.toString() ?? '').trim();
+        final incomingPos = (raw['positionMs'] as num?)?.toInt() ?? 0;
+        final incomingDur = (raw['durationMs'] as num?)?.toInt() ?? 0;
+        final incomingCompleted = raw['completed'] == true;
+        final incomingUpdatedAt = (raw['updatedAt'] as num?)?.toInt() ?? 0;
+        if (incomingUpdatedAt <= 0) continue;
 
-      await saveWatchProgress(
-        videoPath: localEp.videoPath,
-        positionMs: effPos,
-        durationMs: effDur,
-        updatedAtMs: incomingUpdatedAt,
-        triggerAniListScrobble: false,
-      );
-      updatedCount++;
-    }
+        final localEp = findMatchingEpisode(
+          anilistId: anilistId,
+          epNum: epNum,
+          seriesName: seriesName,
+          videoName: videoName,
+        );
+        if (localEp == null) continue;
+
+        final localUpdatedAt = localEp.lastWatchedAt?.millisecondsSinceEpoch ?? 0;
+        if (incomingUpdatedAt <= localUpdatedAt) continue;
+
+        int effDur = incomingDur > 0 ? incomingDur : localEp.totalDurationMs;
+        int effPos = incomingPos;
+        if (incomingCompleted && effPos <= 0 && effDur <= 0) {
+          effDur = 1;
+          effPos = 1;
+        } else if (incomingCompleted && effDur > 0 && !(playback ?? localEp.playback).completed(effPos, effDur)) {
+          effPos = effDur;
+        }
+
+        if (incomingPos < 0 || incomingDur < 0) {
+          throw const FormatException('Negative playback time.');
+        }
+        final result = await _storeProgress(
+          txn, localEp.videoPath, effPos, effDur, incomingUpdatedAt,
+          remote: true,
+        );
+        if (result >= 0) updatedCount++;
+      }
+    });
 
     return updatedCount;
   }

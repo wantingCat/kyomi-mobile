@@ -620,7 +620,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
                                 GradientCtaButton(
                                   onPressed: () => _openPlayer(resumeEp),
                                   icon: Icons.play_arrow_rounded,
-                                  label: resumeEp.watchedPositionMs > 5000
+                                  label: resumeEp.resumePointMs > 0
                                       ? 'Resume ${resumeEp.formattedEpisodeBadge}'
                                       : 'Play ${resumeEp.formattedEpisodeBadge}',
                                 ),

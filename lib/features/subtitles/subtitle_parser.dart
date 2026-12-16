@@ -139,7 +139,9 @@ class SubtitleParser {
     final sepMatch = RegExp(r'^(\d+)(?:[,.](\d+))?').firstMatch(secPart);
     if (sepMatch == null) return null;
     final sec = int.tryParse(sepMatch.group(1)!);
-    if (sec == null) return null;
+    if (sec == null || sec >= 60 || h < 0 || h > 999999 ||
+        m < 0 || m > 999999 || (parts.length == 3 && m >= 60)) return null;
+    if (sepMatch.group(2) == null && secPart.contains(RegExp(r'[.,]'))) return null;
 
     int msNorm = 0;
     final frac = sepMatch.group(2);

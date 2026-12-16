@@ -42,6 +42,7 @@ class WifiTransferServer {
   String? _activeUrl;
   bool _viewWantsWakelock = false;
   int _activeUploadCount = 0;
+  final _activeTargets = <String>{};
 
   final StreamController<TransferEvent> _eventsController =
       StreamController<TransferEvent>.broadcast();
@@ -371,7 +372,16 @@ class WifiTransferServer {
 
     final seriesDir = await LibraryRepository.ensureSeriesFolder(seriesParam);
     final destFile = File(p.join(seriesDir.path, safeFileName));
-    final tempFile = File('${destFile.path}.part');
+    // Competing subtitle variants can remove each other during cleanup.
+    final isSubtitle = EpisodeMatcher.isSubtitleFile(safeFileName);
+    final target = isSubtitle
+        ? p.join(seriesDir.path, EpisodeMatcher.baseStemWithoutTrackSuffixes(safeFileName))
+        : destFile.path;
+    if (!_activeTargets.add(target.toLowerCase())) {
+      return Response(409, body: 'This file is already being uploaded.');
+    }
+    Directory? staging;
+    var installed = false;
 
     final contentLength =
         int.tryParse(req.headers['content-length'] ?? '') ?? 0;
@@ -380,36 +390,42 @@ class WifiTransferServer {
     _activeUploadCount++;
     _refreshWakelock();
 
-    final sink = tempFile.openWrite();
     try {
-      await for (final chunk in req.read()) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (contentLength > 0) {
-          _eventsController.add(
-            TransferEvent(
-              fileName: safeFileName,
-              targetLabel: seriesParam,
-              progress: (received / contentLength).clamp(0.0, 0.99),
-            ),
-          );
+      staging = await seriesDir.createTemp('.upload-');
+      final tempFile = File(p.join(staging.path, 'data.part'));
+      final sink = await tempFile.open(mode: FileMode.write);
+      try {
+        await for (final chunk in req.read()) {
+          await sink.writeFrom(chunk);
+          received += chunk.length;
+          if (contentLength > 0) {
+            _eventsController.add(
+              TransferEvent(
+                fileName: safeFileName,
+                targetLabel: seriesParam,
+                progress: (received / contentLength).clamp(0.0, 0.99),
+              ),
+            );
+          }
         }
+        await sink.flush();
+      } finally {
+        await sink.close();
       }
-      await sink.flush();
-      await sink.close();
+      if (received == 0 ||
+          (req.headers.containsKey('content-length') && received != contentLength)) {
+        throw const FormatException('Incomplete upload. Please retry.');
+      }
 
-      // Clean stale `.ja.retimed.srt` or older `.ja.*` sidecars & reset watch_progress sub override!
-      if (EpisodeMatcher.isSubtitleFile(safeFileName)) {
+      // Same filesystem rename replaces the old file atomically on Android/iOS.
+      await tempFile.rename(destFile.path);
+      installed = true;
+      if (isSubtitle) {
         await LibraryRepository.prepareCleanSubtitleReplacement(
           seriesDir,
           safeFileName,
         );
       }
-
-      if (await destFile.exists()) {
-        await destFile.delete();
-      }
-      await tempFile.rename(destFile.path);
 
       _eventsController.add(
         TransferEvent(
@@ -430,18 +446,28 @@ class WifiTransferServer {
         headers: {'content-type': 'application/json; charset=utf-8'},
       );
     } catch (e) {
-      await sink.close();
-      if (await tempFile.exists()) await tempFile.delete();
+      if (installed) onLibraryChanged.notify();
+      final message = installed
+          ? 'Subtitle saved, but old subtitle settings could not be cleared. $e'
+          : 'Upload failed. $e';
       _eventsController.add(
         TransferEvent(
           fileName: safeFileName,
           targetLabel: seriesParam,
           progress: 0,
-          error: e.toString(),
+          error: message,
         ),
       );
-      return Response.internalServerError(body: e.toString());
+      return e is FormatException
+          ? Response.badRequest(body: message)
+          : Response.internalServerError(body: message);
     } finally {
+      _activeTargets.remove(target.toLowerCase());
+      try {
+        await staging?.delete(recursive: true);
+      } on FileSystemException catch (e) {
+        stderr.writeln('Could not remove upload staging directory: $e');
+      }
       _activeUploadCount = (_activeUploadCount - 1).clamp(0, 999);
       _refreshWakelock();
     }
@@ -578,7 +604,7 @@ class WifiTransferServer {
         return Response.badRequest(body: 'Expected JSON object');
       }
       final rawItems = decoded['items'];
-      if (rawItems is! List) {
+      if (rawItems is! List || rawItems.any((item) => item is! Map)) {
         return Response.badRequest(body: 'Expected items array');
       }
 
@@ -586,8 +612,23 @@ class WifiTransferServer {
           .whereType<Map>()
           .map((m) => Map<String, dynamic>.from(m))
           .toList();
-      final updated = await LibraryRepository.syncWatchProgressFromRemote(items);
-      if (updated > 0) {
+      final settings = decoded['playback'];
+      PlaybackSettings? playback;
+      if (settings != null) {
+        if (settings is! Map || settings['resume'] is! bool ||
+            settings['thresholdPercent'] is! int ||
+            settings['thresholdPercent'] < 50 || settings['thresholdPercent'] > 100) {
+          return Response.badRequest(body: 'Invalid playback settings');
+        }
+        playback = PlaybackSettings(
+          thresholdPercent: settings['thresholdPercent'] as int,
+          resume: settings['resume'] as bool,
+        );
+      }
+      final updated = await LibraryRepository.syncWatchProgressFromRemote(
+        items, playback: playback,
+      );
+      if (updated > 0 || playback != null) {
         onLibraryChanged.notify();
       }
 
@@ -636,7 +677,7 @@ class WifiTransferServer {
         return Response.badRequest(body: 'Expected JSON object');
       }
       final rawList = decoded['words'] ?? decoded['items'];
-      if (rawList is! List) {
+      if (rawList is! List || rawList.any((item) => item is! Map)) {
         return Response.badRequest(body: 'Expected words array');
       }
 

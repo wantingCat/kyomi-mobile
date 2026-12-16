@@ -131,6 +131,32 @@ Language: ja
     });
   });
 
+  test('Desktop and mobile playback boundaries agree', () {
+    const settings = PlaybackSettings();
+    expect(settings.completed(85000, 100000), isTrue);
+    expect(settings.resumePoint(85000, 100000), 0);
+    expect(settings.resumePoint(15000, 100000), 0);
+    expect(settings.resumePoint(84000, 100000), 81000);
+    expect(const PlaybackSettings(resume: false).resumePoint(60000, 100000), 0);
+  });
+
+  test('Shared desktop retiming cases', () async {
+    final cases = jsonDecode(await File('test/fixtures/retiming.json').readAsString()) as List;
+    for (final entry in cases) {
+      final rows = entry['cues'] as List;
+      List<SubtitleCue> track(int col) => List.generate(rows.length, (i) {
+        final start = rows[i][col] as int;
+        return SubtitleCue(index: i, startMs: start, endMs: start + (rows[i][2] as int),
+            rawText: 'Line $i', plainText: 'Line $i');
+      });
+      final result = SubtitleRetimer.alignToReference(targetCues: track(0), referenceCues: track(1));
+      expect(result.segmentOffsetsMs, entry['offsets']);
+      expect(result.retimedCues.map((c) => c.startMs), rows.map((r) => r[1]));
+      expect(SubtitleRetimer.alignToReference(targetCues: track(0),
+          referenceCues: track(1).take(14).toList()).applied, isFalse);
+    }
+  });
+
   group('SubtitleRetimer (alass-style Piecewise Alignment)', () {
     test('fixes both initial offset AND mid-episode TV commercial break jump', () {
       // Realistic irregular anime dialogue cadence (varied gaps & line lengths)
@@ -698,6 +724,25 @@ Language: ja
       expect(await orphanSeries.exists(), isFalse);
     });
 
+    test('Upgrade keeps v2 data and imports all contexts idempotently', () async {
+      final old = await AppDatabase.instance();
+      await old.execute('DROP TABLE playback_settings');
+      await old.execute('PRAGMA user_version = 2');
+      final words = [
+        for (var i = 0; i < 401; i++)
+          {'expression': 'word$i', 'sentence': 'sentence$i', 'createdAt': i + 1},
+        {'expression': 'word0', 'sentence': 'another context', 'createdAt': 402},
+      ];
+      await YomitanLookupService.upsertSyncedWords(words.take(1).toList());
+      await AppDatabase.close();
+      final settings = await PlaybackSettings.load(await AppDatabase.instance());
+      expect(settings.thresholdPercent, 85);
+      expect(settings.resume, isTrue);
+      expect(await YomitanLookupService.upsertSyncedWords(words), 401);
+      expect(await YomitanLookupService.upsertSyncedWords(words), 0);
+      expect(await YomitanLookupService.listSavedWordsSince(0), hasLength(402));
+    });
+
     test('Protocol v2 Desktop-Mobile Sync: /api/status, /api/series, clean subtitle upload, progress & word sync', () async {
       SharedPreferences.setMockInitialValues({});
       final mediaRoot = Directory(p.join(tempDir.path, 'MediaSync'));
@@ -765,7 +810,19 @@ Language: ja
         body: freshSubBytes,
         headers: {'content-length': '${freshSubBytes.length}'},
       );
+      final existing = File(p.join(staleRetimed.parent.path, 'Frieren - 01.ja.cc.srt'));
+      await existing.writeAsString('previous');
+      final incomplete = await handler(shelf.Request(
+        'POST',
+        uploadReq.requestedUri,
+        body: Stream<List<int>>.value([1, 2]),
+        headers: {'content-length': '10'},
+      ));
+      expect(incomplete.statusCode, 400);
+      expect(await existing.readAsString(), 'previous');
+      expect(await staleRetimed.exists(), isTrue);
       final uploadRes = await handler(uploadReq);
+      expect(await existing.readAsString(), freshSubContent);
       expect(uploadRes.statusCode, 200);
       expect(await staleRetimed.exists(), isFalse);
 
@@ -838,11 +895,37 @@ Language: ja
                 'completed': true,
                 'updatedAt': 2500,
               },
+              {
+                'anilistId': 154587,
+                'episodeNumber': 1,
+                'positionMs': 5000,
+                'updatedAt': 2000,
+              },
             ],
           }),
         ),
       );
       expect(jsonDecode(await newerProgRes.readAsString())['updated'], 1);
+
+      // A bad second entry must roll back the entire batch.
+      final invalidBatch = await handler(
+        shelf.Request(
+          'POST',
+          Uri.parse('http://localhost/api/sync/progress'),
+          body: jsonEncode({
+            'items': [
+              for (final position in [2000, -1])
+                {
+                  'anilistId': 154587,
+                  'episodeNumber': 1,
+                  'positionMs': position,
+                  'updatedAt': position > 0 ? 3000 : 4000,
+                },
+            ],
+          }),
+        ),
+      );
+      expect(invalidBatch.statusCode, 400);
 
       final getProgRes = await handler(
         shelf.Request('GET', Uri.parse('http://localhost/api/sync/progress')),
@@ -851,6 +934,28 @@ Language: ja
           jsonDecode(await getProgRes.readAsString())['items'] as List<dynamic>;
       expect(progItems.first['completed'], isTrue);
       expect(progItems.first['updatedAt'], 2500);
+
+      final fractional = File(p.join(seriesDir.path, 'Frieren - 01.5.mkv'));
+      await fractional.writeAsBytes([1, 2, 3]);
+      final syncSettings = await handler(shelf.Request(
+        'POST', Uri.parse('http://localhost/api/sync/progress'),
+        body: jsonEncode({
+          'playback': {'thresholdPercent': 95, 'resume': false},
+          'items': [
+            for (final ms in [1700000000002, 1700000000001])
+              {'anilistId': 154587, 'episodeNumber': 1.5, 'updatedAt': ms,
+               'positionMs': ms.isEven ? 90000 : 20000, 'durationMs': 100000},
+          ],
+        }),
+      ));
+      expect(syncSettings.statusCode, 200);
+      final synced = await LibraryRepository.scanLibrary();
+      final recap = synced.seriesList.expand((s) => s.episodes)
+          .singleWhere((ep) => ep.episodeNumber == 1.5);
+      expect(recap.watchedPositionMs, 90000);
+      expect(recap.isCompleted, isFalse);
+      expect(recap.resumePointMs, 0);
+      expect(recap.playback.thresholdPercent, 95);
 
       // 5. POST & GET /api/sync/words -> deduplicates on (expression, reading, sentence)
       final postWords1 = await handler(
@@ -911,6 +1016,7 @@ Language: ja
         'eyJhbGciOiJIUzI1NiJ9.url.sig',
       );
 
+      bool lookupFailed = false;
       bool isOnline = true;
       int remoteProgress = 8;
       String remoteStatus = 'CURRENT';
@@ -935,6 +1041,9 @@ Language: ja
         }
 
         if (query.contains('MediaList(')) {
+          if (lookupFailed) {
+            return (statusCode: 200, body: '{"errors":[{"message":"Unavailable"}]}');
+          }
           return (
             statusCode: 200,
             body: jsonEncode({
@@ -998,6 +1107,11 @@ Language: ja
 
       // 3. Back online, but AniList ALREADY has progress = 8 -> MUST NOT downgrade to 3!
       isOnline = true;
+      lookupFailed = true;
+      await AniListSyncService.flushQueue();
+      expect(savedMutations, isEmpty);
+      expect(await AniListSyncService.pendingQueueCount(), 1);
+      lookupFailed = false;
       remoteProgress = 8;
       await AniListSyncService.flushQueue();
       expect(savedMutations, isEmpty); // Non-regression guard prevented mutation!
@@ -1014,6 +1128,17 @@ Language: ja
       expect(savedMutations.length, 1);
       expect(savedMutations.first['progress'], 12);
       expect(savedMutations.first['status'], 'COMPLETED');
+      remoteStatus = 'REPEATING';
+      remoteProgress = 3;
+      for (final ep in [2, 4]) {
+        await AniListSyncService.enqueueScrobble(
+          anilistId: 154587, episodeNumber: ep, totalEpisodes: 12,
+        );
+        await AniListSyncService.flushQueue();
+      }
+      expect(savedMutations.length, 2);
+      expect(savedMutations.last['status'], 'REPEATING');
+      expect(savedMutations.last['progress'], 4);
       expect(await AniListSyncService.pendingQueueCount(), 0);
     });
   });

@@ -242,13 +242,15 @@ class AniListSyncService {
   }
 
   /// Called silently from `LibraryRepository.saveWatchProgress` whenever an
-  /// episode crosses the 88% completion threshold.
+  /// episode crosses the configured completion threshold.
   static Future<void> maybeScrobbleCompletedVideo({
     required String videoPath,
     required int positionMs,
     required int durationMs,
   }) async {
-    if (durationMs <= 0 || (positionMs / durationMs) < 0.88) return;
+    if (durationMs <= 0 || positionMs * 2 < durationMs) return;
+    final playback = await PlaybackSettings.load(await AppDatabase.instance());
+    if (!playback.completed(positionMs, durationMs)) return;
 
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -281,7 +283,7 @@ class AniListSyncService {
   }
 
   /// Flushes queued scrobbles to AniList while strictly enforcing non-regression:
-  /// if AniList already shows `progress >= episodeNumber` (and isn't `REPEATING`),
+  /// if AniList already shows `progress >= episodeNumber`,
   /// the remote entry is NEVER downgraded.
   static Future<int> flushQueue() async {
     if (_flushing) return 0;
@@ -363,28 +365,22 @@ class AniListSyncService {
         if (checkRes.statusCode == 200 || checkRes.statusCode == 404) {
           try {
             final parsed = jsonDecode(checkRes.body);
-            if (parsed is Map) {
-              final ml = parsed['data']?['MediaList'];
-              if (ml is Map) {
-                existingMediaList = Map<String, dynamic>.from(ml);
-              } else {
-                // Verify if errors is simply AniList's 404 "Not Found." for a new entry
-                final errors = parsed['errors'];
-                final isNotFound = errors is List &&
-                    errors.any(
-                      (e) =>
-                          e is Map &&
-                          ((e['status'] == 404) ||
-                              (e['message']
-                                      ?.toString()
-                                      .toLowerCase()
-                                      .contains('not found') ??
-                                  false)),
-                    );
-                if (!isNotFound && checkRes.statusCode != 200) {
-                  continue;
-                }
-              }
+            if (parsed is! Map) continue;
+            final ml = parsed['data']?['MediaList'];
+            final errors = parsed['errors'];
+            if (ml is Map && ml['progress'] is int && ml['status'] is String) {
+              if (errors is List && errors.isNotEmpty) continue;
+              existingMediaList = Map<String, dynamic>.from(ml);
+            } else {
+              // Only a confirmed missing entry is safe to create.
+              final missing = ml == null &&
+                  errors is List &&
+                  errors.isNotEmpty &&
+                  errors.every((e) =>
+                      e is Map &&
+                      (e['status'] == 404 ||
+                          e['message']?.toString().toLowerCase() == 'not found.'));
+              if (!missing) continue;
             }
           } catch (_) {
             continue;
@@ -398,9 +394,7 @@ class AniListSyncService {
         final remoteStatus = existingMediaList?['status']?.toString();
 
         // Safety Rule: Never regress remote progress!
-        if (existingMediaList != null &&
-            remoteProgress >= targetEp &&
-            remoteStatus != 'REPEATING') {
+        if (existingMediaList != null && remoteProgress >= targetEp) {
           await db.delete(
             'anilist_scrobble_queue',
             where: 'anilist_id = ? AND episode_number <= ?',
@@ -507,7 +501,7 @@ class AniListSyncService {
         if (item is! Map) continue;
         final mediaId = (item['mediaId'] as num?)?.toInt();
         final remoteProg = (item['progress'] as num?)?.toInt() ?? 0;
-        if (mediaId == null || remoteProg <= 0) continue;
+        if (mediaId == null || remoteProg <= 0 || item['status'] == 'REPEATING') continue;
 
         final folders = foldersByAnilistId[mediaId] ?? const [];
         for (final folder in folders) {

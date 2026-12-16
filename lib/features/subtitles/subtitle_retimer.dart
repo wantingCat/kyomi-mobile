@@ -10,501 +10,226 @@ import 'subtitle_models.dart';
 /// Handles both global constant offsets AND mid-episode commercial break splits,
 /// while refusing to corrupt already-synced or sparse sign-only tracks.
 class SubtitleRetimer {
-  /// Synchronizes [targetCues] to [referenceCues] using candidate-offset
-  /// Viterbi dynamic programming with a segment split penalty, followed by
-  /// exact per-segment median refinement and strict confidence gating.
+  // Keep integer scoring, tie breaks and confidence checks in sync with
+  // src-tauri/src/subtitles/alignment.rs. Both suites use retiming.json.
   static RetimeSummary alignToReference({
     required List<SubtitleCue> targetCues,
     required List<SubtitleCue> referenceCues,
-    int maxSearchShiftMs = 35000, // +/- 35 seconds (prevents 3-minute sign snaps)
-    double splitPenaltyMs = 9500.0, // ~9.5s overlap equivalent required to justify a commercial break split
+    int maxSearchShiftMs = 35000,
+    double splitPenaltyMs = 9500,
   }) {
-    if (targetCues.isEmpty || referenceCues.isEmpty) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: 0,
-        segmentOffsetsMs: const [0],
-        matchConfidence: 0.0,
-        applied: false,
-        alreadyInSync: false,
-      );
-    }
-
-    // 1. Filter out typesetting/signs/karaoke & early <20s bumpers, then collapse <40ms ASS frames
-    final filteredRef = referenceCues
-        .where(
-          (c) =>
-              !c.isSignOrSong &&
-              !MkvSubtitleExtractor.isEarlyBumperCue(c.startMs, c.plainText),
-        )
-        .toList()
-      ..sort((a, b) => a.startMs.compareTo(b.startMs));
-
-    final ref = _deduplicateSimultaneousFrames(filteredRef);
-
-    // Reject sparse / sign-only reference tracks upfront
-    if (ref.length < 15) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: 0,
-        segmentOffsetsMs: const [0],
-        matchConfidence: 0.0,
-        applied: false,
-        alreadyInSync: false,
-      );
-    }
-
-    final spokenTargetIndices = <int>[];
-    for (int i = 0; i < targetCues.length; i++) {
-      final t = targetCues[i];
-      if (!t.isSignOrSong &&
-          !MkvSubtitleExtractor.isEarlyBumperCue(t.startMs, t.plainText)) {
-        spokenTargetIndices.add(i);
-      }
-    }
-    if (spokenTargetIndices.isEmpty) {
-      for (int i = 0; i < targetCues.length; i++) {
-        spokenTargetIndices.add(i);
-      }
-    }
-
-    final targetSpanMs = targetCues[spokenTargetIndices.last].endMs -
-        targetCues[spokenTargetIndices.first].startMs;
-    final refSpanMs = ref.last.endMs - ref.first.startMs;
-
-    if (targetCues.length >= 25 &&
-        targetSpanMs > 0 &&
-        refSpanMs < 0.55 * targetSpanMs) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: 0,
-        segmentOffsetsMs: const [0],
-        matchConfidence: 0.0,
-        applied: false,
-        alreadyInSync: false,
-      );
-    }
-
-    // 2. Discover up to 10 distinct high-density candidate peaks (>= 350ms apart, including 0ms)
-    final candidates = _discoverCandidateOffsets(
-      target: targetCues,
-      ref: ref,
-      maxShiftMs: maxSearchShiftMs,
-    );
-
-    final int n = targetCues.length;
-    final int kCount = candidates.length;
-
-    // 3. Viterbi Dynamic Programming over N target cues x K candidate offsets
-    List<double> prevDp = List<double>.filled(kCount, 0.0);
-    final backpointers = List<List<int>>.generate(
-      n,
-      (_) => List<int>.filled(kCount, 0),
-    );
-
-    for (int i = 0; i < n; i++) {
-      final cue = targetCues[i];
-      final isIgnoredCue = cue.isSignOrSong ||
-          MkvSubtitleExtractor.isEarlyBumperCue(cue.startMs, cue.plainText);
-
-      double bestPrevVal = double.negativeInfinity;
-      int bestPrevIdx = 0;
-      if (i > 0) {
-        for (int k = 0; k < kCount; k++) {
-          if (prevDp[k] > bestPrevVal) {
-            bestPrevVal = prevDp[k];
-            bestPrevIdx = k;
-          }
-        }
-      }
-
-      final nextDp = List<double>.filled(kCount, 0.0);
-      for (int k = 0; k < kCount; k++) {
-        final reward = isIgnoredCue
-            ? 0.0
-            : _intervalOverlapWithSortedRef(
-                cue.startMs + candidates[k],
-                cue.endMs + candidates[k],
-                ref,
-              );
-
-        if (i == 0) {
-          nextDp[k] = reward;
-          backpointers[0][k] = k;
-        } else {
-          final stayScore = prevDp[k];
-          final switchScore = bestPrevVal - splitPenaltyMs;
-          if (stayScore >= switchScore) {
-            nextDp[k] = stayScore + reward;
-            backpointers[i][k] = k;
-          } else {
-            nextDp[k] = switchScore + reward;
-            backpointers[i][k] = bestPrevIdx;
-          }
-        }
-      }
-      prevDp = nextDp;
-    }
-
-    // Backtrack optimal offset sequence
-    int bestFinalK = 0;
-    double bestFinalScore = double.negativeInfinity;
-    for (int k = 0; k < kCount; k++) {
-      if (prevDp[k] > bestFinalScore) {
-        bestFinalScore = prevDp[k];
-        bestFinalK = k;
-      }
-    }
-
-    final chosenK = List<int>.filled(n, 0);
-    int curK = bestFinalK;
-    for (int i = n - 1; i >= 0; i--) {
-      chosenK[i] = curK;
-      curK = backpointers[i][curK];
-    }
-
-    // 4. Group contiguous cues sharing the same candidate offset into segments
-    //    and refine each segment's exact offset via median onset delta.
-    final segments = <_Segment>[];
-    int segStart = 0;
-    for (int i = 1; i <= n; i++) {
-      if (i == n || chosenK[i] != chosenK[segStart]) {
-        final coarseOffset = candidates[chosenK[segStart]];
-        final refinedOffset = _refineSegmentOffset(
-          targetCues: targetCues,
-          startIdx: segStart,
-          endIdx: i,
-          coarseOffsetMs: coarseOffset,
-          ref: ref,
+    RetimeSummary unchanged({bool synced = false, double confidence = 0}) =>
+        RetimeSummary(
+          retimedCues: targetCues,
+          segmentsCount: synced ? 1 : 0,
+          segmentOffsetsMs: const [0],
+          matchConfidence: confidence,
+          applied: false,
+          alreadyInSync: synced,
         );
-        segments.add(_Segment(segStart, i, refinedOffset));
-        segStart = i;
-      }
+
+    final target = _dialogue(targetCues);
+    final ref = _dialogue(referenceCues);
+    if (target.length < 5 || ref.length < 15) return unchanged();
+    final span = target.last.endMs - target.first.startMs;
+    if (target.length >= 25 &&
+        (span <= 0 || ref.last.endMs - ref.first.startMs < span * 55 ~/ 100)) {
+      return unchanged();
     }
 
-    // 5. Apply refined offsets per segment WITHOUT any global monotonic ratchet!
-    //    Only trim/clamp local overlaps right at segment boundaries.
-    final retimed = <SubtitleCue>[];
-    int totalSpokenDurationMs = 0;
-    double matchedDurationOverlapMs = 0.0;
-
-    for (int sIdx = 0; sIdx < segments.length; sIdx++) {
-      final seg = segments[sIdx];
-      for (int i = seg.startIdx; i < seg.endIdx; i++) {
-        final orig = targetCues[i];
-        int newStart = math.max(0, orig.startMs + seg.offsetMs);
-        int newEnd = math.max(newStart + 200, orig.endMs + seg.offsetMs);
-
-        // Local boundary clamp ONLY at the transition between two segments
-        if (sIdx > 0 && i == seg.startIdx && retimed.isNotEmpty) {
-          final prev = retimed.last;
-          if (prev.endMs > newStart) {
-            if (newStart > prev.startMs + 150) {
-              retimed[retimed.length - 1] = prev.copyWithTiming(
-                startMs: prev.startMs,
-                endMs: newStart,
-              );
-            } else if (prev.startMs - newStart <= 2500) {
-              newStart = prev.startMs + 40;
-              newEnd = math.max(newStart + 200, newEnd);
-            }
-          }
+    final offsets = _candidates(target, ref, maxSearchShiftMs);
+    if (offsets.isEmpty) return unchanged();
+    int globalScore(int offset) =>
+        target.fold<int>(0, (sum, cue) => sum + _score(cue, offset, ref));
+    final baseline = globalScore(0);
+    var best = 0;
+    var bestScore = baseline;
+    for (var i = 1; i < offsets.length; i++) {
+      final base = offsets[i];
+      var peak = -1;
+      for (var off = base - 150; off <= base + 150; off += 10) {
+        if (off.abs() > maxSearchShiftMs) continue;
+        final score = globalScore(off);
+        if (score > peak) {
+          offsets[i] = off;
+          peak = score;
         }
-
-        retimed.add(orig.copyWithTiming(startMs: newStart, endMs: newEnd));
+      }
+      if (peak > bestScore ||
+          (peak == bestScore && offsets[i].abs() < best.abs())) {
+        bestScore = peak;
+        best = offsets[i];
       }
     }
 
-    // 6. Confidence & Beat-0ms Gates (matches Kyomi Desktop rules)
-    int retimedSpokenHits = 0;
-    int unshiftedSpokenHits = 0;
-    double retimedScore = 0.0;
-    double unshiftedScore = 0.0;
-
-    for (final i in spokenTargetIndices) {
-      final orig = targetCues[i];
-      final rt = retimed[i];
-      totalSpokenDurationMs += orig.durationMs;
-
-      final rtRawOv = _rawOverlapMs(rt.startMs, rt.endMs, ref);
-      matchedDurationOverlapMs += rtRawOv;
-      if (rtRawOv > 0) retimedSpokenHits++;
-      retimedScore += _intervalOverlapWithSortedRef(rt.startMs, rt.endMs, ref);
-
-      final unshiftedRawOv = _rawOverlapMs(orig.startMs, orig.endMs, ref);
-      if (unshiftedRawOv > 0) unshiftedSpokenHits++;
-      unshiftedScore +=
-          _intervalOverlapWithSortedRef(orig.startMs, orig.endMs, ref);
+    final shifts = _fit(target, ref, offsets, best, splitPenaltyMs.round());
+    var score = 0;
+    var hits = 0;
+    for (var i = 0; i < target.length; i++) {
+      final cue = target[i];
+      final value = _score(cue, math.max(-cue.startMs, shifts[i]), ref);
+      score += value;
+      if (value > 250) hits++;
+    }
+    if (score <= 0 || score * 100 < baseline * 118) {
+      hits = target.where((cue) => _score(cue, 0, ref) > 250).length;
+      shifts.fillRange(0, shifts.length, 0);
+    }
+    final confidence = hits / target.length;
+    if (confidence < 0.30) return unchanged();
+    if (shifts.every((ms) => ms == 0)) {
+      return unchanged(synced: true, confidence: confidence);
     }
 
-    final spokenCount = spokenTargetIndices.length;
-    final retimedCueOverlapRatio =
-        spokenCount > 0 ? retimedSpokenHits / spokenCount : 0.0;
-    final unshiftedCueOverlapRatio =
-        spokenCount > 0 ? unshiftedSpokenHits / spokenCount : 0.0;
-    final durationConfidence = totalSpokenDurationMs > 0
-        ? (matchedDurationOverlapMs / totalSpokenDurationMs).clamp(0.0, 1.0)
-        : 0.0;
-    final confidence = math.max(durationConfidence, retimedCueOverlapRatio);
-
-    final maxAbsOffsetMs =
-        segments.fold<int>(0, (m, s) => math.max(m, s.offsetMs.abs()));
-
-    // Gate A: Require at least 30% of spoken target cues to overlap a reference cue
-    if (retimedCueOverlapRatio < 0.30) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: segments.length,
-        segmentOffsetsMs: segments.map((s) => s.offsetMs).toList(),
-        matchConfidence: retimedCueOverlapRatio,
-        applied: false,
-        alreadyInSync: false,
-      );
+    final segments = <({int start, int offset})>[];
+    for (var i = 0; i < shifts.length; i++) {
+      if (i == 0 || shifts[i] != shifts[i - 1]) {
+        segments
+            .add((start: i == 0 ? 0 : target[i].startMs, offset: shifts[i]));
+      }
     }
-
-    // Gate B: Already aligned within +/- 250ms -> keep untouched original cues
-    if (maxAbsOffsetMs < 250) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: 1,
-        segmentOffsetsMs: const [0],
-        matchConfidence: confidence,
-        applied: false,
-        alreadyInSync: true,
-      );
-    }
-
-    // Gate C: Non-zero shift (>= 250ms) must beat 0ms unshifted overlap score by >= 18%
-    final beatsUnshifted = unshiftedScore <= 0.0
-        ? retimedScore > 0.0
-        : retimedScore >= unshiftedScore * 1.18;
-    if (!beatsUnshifted) {
-      return RetimeSummary(
-        retimedCues: targetCues,
-        segmentsCount: 1,
-        segmentOffsetsMs: const [0],
-        matchConfidence: unshiftedCueOverlapRatio,
-        applied: false,
-        alreadyInSync: unshiftedCueOverlapRatio >= 0.30,
-      );
+    int mapTime(int ms) {
+      final segment = segments.lastWhere((s) => s.start <= ms,
+          orElse: () => segments.first);
+      return math.max(0, ms + segment.offset);
     }
 
     return RetimeSummary(
-      retimedCues: retimed,
+      retimedCues: targetCues.map((cue) {
+        final start = mapTime(cue.startMs);
+        return cue.copyWithTiming(
+          startMs: start,
+          endMs: math.max(
+              mapTime(cue.endMs), start + math.min(100, cue.durationMs)),
+        );
+      }).toList(),
       segmentsCount: segments.length,
-      segmentOffsetsMs: segments.map((s) => s.offsetMs).toList(),
+      segmentOffsetsMs: segments.map((s) => s.offset).toList(),
       matchConfidence: confidence,
       applied: true,
       alreadyInSync: false,
     );
   }
 
-  static List<SubtitleCue> _deduplicateSimultaneousFrames(
-    List<SubtitleCue> sortedCues,
-  ) {
-    if (sortedCues.isEmpty) return const [];
-    final out = <SubtitleCue>[sortedCues.first];
-    for (int i = 1; i < sortedCues.length; i++) {
-      final prev = out.last;
-      final cur = sortedCues[i];
-      if ((cur.startMs - prev.startMs).abs() < 40) {
-        if (cur.endMs > prev.endMs) {
-          out[out.length - 1] = prev.copyWithTiming(
-            startMs: prev.startMs,
-            endMs: cur.endMs,
-          );
-        }
-      } else {
-        out.add(cur);
-      }
+  static List<SubtitleCue> _dialogue(List<SubtitleCue> cues) {
+    final sorted = cues
+        .where((c) =>
+            !c.isSignOrSong &&
+            c.durationMs > 0 &&
+            c.durationMs <= 15000 &&
+            !MkvSubtitleExtractor.isEarlyBumperCue(c.startMs, c.plainText))
+        .toList()
+      ..sort((a, b) => a.startMs.compareTo(b.startMs));
+    final result = <SubtitleCue>[];
+    for (final cue in sorted) {
+      if (result.isNotEmpty &&
+          cue.startMs - result.last.startMs < 40 &&
+          (cue.endMs - result.last.endMs).abs() < 40) continue;
+      result.add(cue);
     }
-    return out;
+    return result;
   }
 
-  static List<int> _discoverCandidateOffsets({
-    required List<SubtitleCue> target,
-    required List<SubtitleCue> ref,
-    required int maxShiftMs,
-  }) {
-    const int binSizeMs = 50;
-    const int maxPeaks = 10;
-    const int minPeakSeparationMs = 350;
-    final histogram = <int, double>{0: 1.0};
+  static int _lowerBound(List<SubtitleCue> ref, int ms, {bool end = false}) {
+    var lo = 0;
+    var hi = ref.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if ((end ? ref[mid].endMs : ref[mid].startMs) < ms) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
 
-    // Vote on 50ms offset bins from start-time differences within [-maxShiftMs, +maxShiftMs]
+  static int _score(SubtitleCue cue, int offset, List<SubtitleCue> ref) {
+    final start = cue.startMs + offset;
+    final end = cue.endMs + offset;
+    if (end < 0) return -400;
+    if (end < ref.first.startMs - 1000) return -300;
+    var best = 0;
+    for (var i = _lowerBound(ref, start - 500, end: true);
+        i < ref.length;
+        i++) {
+      final r = ref[i];
+      if (r.startMs > end + 500) break;
+      final overlap = math.max<int>(
+          0, math.min<int>(end, r.endMs) - math.max<int>(start, r.startMs));
+      final bonus = math.max<int>(0, 250 - (start - r.startMs).abs()) * 2;
+      best = math.max(best, overlap + bonus);
+    }
+    return best;
+  }
+
+  static List<int> _candidates(
+      List<SubtitleCue> target, List<SubtitleCue> ref, int limit) {
+    final histogram = <int, int>{};
     for (final t in target) {
-      if (t.isSignOrSong ||
-          MkvSubtitleExtractor.isEarlyBumperCue(t.startMs, t.plainText)) {
-        continue;
-      }
-      int lo = 0;
-      int hi = ref.length;
-      final minRefStart = t.startMs - maxShiftMs;
-      final maxRefStart = t.startMs + maxShiftMs;
-      while (lo < hi) {
-        final mid = (lo + hi) >> 1;
-        if (ref[mid].startMs < minRefStart) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-
-      for (int j = lo; j < ref.length && ref[j].startMs <= maxRefStart; j++) {
-        final r = ref[j];
-        final diff = r.startMs - t.startMs;
-        if (diff.abs() > maxShiftMs) continue;
-        final bin = (diff / binSizeMs).round() * binSizeMs;
-        final durRatio = math.min(t.durationMs, r.durationMs) /
-            math.max(1, math.max(t.durationMs, r.durationMs));
-        final weight = 0.4 + 0.6 * durRatio;
-        histogram[bin] = (histogram[bin] ?? 0.0) + weight;
-        if ((bin - binSizeMs).abs() <= maxShiftMs) {
-          histogram[bin - binSizeMs] =
-              (histogram[bin - binSizeMs] ?? 0.0) + weight * 0.45;
-        }
-        if ((bin + binSizeMs).abs() <= maxShiftMs) {
-          histogram[bin + binSizeMs] =
-              (histogram[bin + binSizeMs] ?? 0.0) + weight * 0.45;
+      for (var i = _lowerBound(ref, t.startMs - limit); i < ref.length; i++) {
+        final r = ref[i];
+        final delta = r.startMs - t.startMs;
+        if (delta > limit) break;
+        final diff = (t.durationMs - r.durationMs).abs();
+        if (diff > 2500) continue;
+        final bin = (delta / 50).round() * 50;
+        final weight = math.max(200, 1500 - diff ~/ 2);
+        for (final offset in [bin - 50, bin, bin + 50]) {
+          histogram[offset] =
+              (histogram[offset] ?? 0) + weight * (offset == bin ? 2 : 1);
         }
       }
     }
-
-    final sortedEntries = histogram.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-
-    // Keep at most 10 distinct peaks separated by >= 350ms, always including 0ms
-    final selected = <int>[0];
-    for (final entry in sortedEntries) {
-      if (selected.length >= maxPeaks) break;
-      final candidate = entry.key;
-      if (candidate.abs() > maxShiftMs) continue;
-      if (selected.every(
-        (existing) => (existing - candidate).abs() >= minPeakSeparationMs,
-      )) {
-        selected.add(candidate);
-      }
+    if (histogram.isEmpty) return [];
+    final ranked = histogram.keys.toList()
+      ..sort((a, b) {
+        final score = histogram[b]!.compareTo(histogram[a]!);
+        if (score != 0) return score;
+        final distance = a.abs().compareTo(b.abs());
+        return distance != 0 ? distance : a.compareTo(b);
+      });
+    final result = [0];
+    for (final offset in ranked) {
+      if (result.every((v) => (v - offset).abs() >= 350)) result.add(offset);
+      if (result.length == 10) break;
     }
-    selected.sort();
-    return selected;
+    return result;
   }
 
-  static double _rawOverlapMs(
-    int startMs,
-    int endMs,
-    List<SubtitleCue> ref,
-  ) {
-    if (endMs <= startMs || ref.isEmpty) return 0.0;
-    int lo = 0;
-    int hi = ref.length;
-    while (lo < hi) {
-      final mid = (lo + hi) >> 1;
-      if (ref[mid].endMs <= startMs) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-
-    double overlap = 0.0;
-    for (int j = lo; j < ref.length && ref[j].startMs < endMs; j++) {
-      final r = ref[j];
-      final ovStart = math.max(startMs, r.startMs);
-      final ovEnd = math.min(endMs, r.endMs);
-      if (ovEnd > ovStart) {
-        overlap += (ovEnd - ovStart);
-      }
-    }
-    return overlap;
-  }
-
-  static double _intervalOverlapWithSortedRef(
-    int startMs,
-    int endMs,
-    List<SubtitleCue> ref,
-  ) {
-    if (endMs <= startMs || ref.isEmpty) return 0.0;
-
-    int lo = 0;
-    int hi = ref.length;
-    while (lo < hi) {
-      final mid = (lo + hi) >> 1;
-      if (ref[mid].endMs <= startMs) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-
-    double overlap = 0.0;
-    for (int j = lo; j < ref.length && ref[j].startMs < endMs; j++) {
-      final r = ref[j];
-      final ovStart = math.max(startMs, r.startMs);
-      final ovEnd = math.min(endMs, r.endMs);
-      if (ovEnd > ovStart) {
-        overlap += (ovEnd - ovStart);
-        final onsetDelta = (startMs - r.startMs).abs();
-        if (onsetDelta < 350) {
-          overlap += (350 - onsetDelta) * 0.6;
+  // Penalize changing offset between adjacent lines. Backtrack the best path
+  // so a commercial break can shift the second half independently.
+  static List<int> _fit(List<SubtitleCue> target, List<SubtitleCue> ref,
+      List<int> offsets, int best, int penalty) {
+    final n = target.length;
+    final k = offsets.length;
+    if (n < 20 || k < 2) return List.filled(n, best);
+    var scores = [
+      for (final off in offsets)
+        _score(target.first, off, ref) - (off == best ? 0 : 200)
+    ];
+    final back = List.generate(n, (_) => List.filled(k, 0));
+    for (var i = 1; i < n; i++) {
+      final next = List.filled(k, 0);
+      for (var j = 0; j < k; j++) {
+        var value = scores[j];
+        back[i][j] = j;
+        for (var prev = 0; prev < k; prev++) {
+          if (scores[prev] - penalty > value) {
+            value = scores[prev] - penalty;
+            back[i][j] = prev;
+          }
         }
+        next[j] = value + _score(target[i], offsets[j], ref);
       }
+      scores = next;
     }
-    return overlap;
-  }
-
-  static int _refineSegmentOffset({
-    required List<SubtitleCue> targetCues,
-    required int startIdx,
-    required int endIdx,
-    required int coarseOffsetMs,
-    required List<SubtitleCue> ref,
-  }) {
-    final deltas = <int>[];
-    for (int i = startIdx; i < endIdx; i++) {
-      final t = targetCues[i];
-      if (t.isSignOrSong ||
-          MkvSubtitleExtractor.isEarlyBumperCue(t.startMs, t.plainText)) {
-        continue;
-      }
-      final approxStart = t.startMs + coarseOffsetMs;
-
-      int? bestDelta;
-      int bestAbs = 601;
-      int lo = 0;
-      int hi = ref.length;
-      while (lo < hi) {
-        final mid = (lo + hi) >> 1;
-        if (ref[mid].startMs < approxStart - 600) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      for (int j = lo;
-          j < ref.length && ref[j].startMs <= approxStart + 600;
-          j++) {
-        final d = ref[j].startMs - t.startMs;
-        final absDiff = (d - coarseOffsetMs).abs();
-        if (absDiff < bestAbs) {
-          bestAbs = absDiff;
-          bestDelta = d;
-        }
-      }
-      if (bestDelta != null) {
-        deltas.add(bestDelta);
-      }
+    var index = scores.lastIndexOf(scores.reduce(math.max));
+    final shifts = List.filled(n, 0);
+    for (var i = n - 1; i >= 0; i--) {
+      shifts[i] = offsets[index];
+      index = back[i][index];
     }
-
-    if (deltas.isEmpty) return coarseOffsetMs;
-    deltas.sort();
-    return deltas[deltas.length ~/ 2];
+    return shifts;
   }
-}
-
-class _Segment {
-  final int startIdx;
-  final int endIdx;
-  final int offsetMs;
-
-  const _Segment(this.startIdx, this.endIdx, this.offsetMs);
 }
