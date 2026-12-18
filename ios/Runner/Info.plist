@@ -32,6 +32,11 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Kyomi hosts a local Wi-Fi transfer page so you can drag and drop anime MKVs, subtitles, and Yomitan dictionaries from your PC browser.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+		<string>_kyomi._tcp</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

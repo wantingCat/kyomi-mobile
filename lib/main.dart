@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'core/theme/kyomi_brand_mark.dart';
 import 'core/theme/kyomi_theme.dart';
 import 'features/dictionary/dictionaries_settings_view.dart';
+import 'features/library/library_repository.dart';
 import 'features/library/library_view.dart';
 import 'features/saved_words/saved_words_view.dart';
 import 'features/transfer/wifi_transfer_server.dart';
@@ -39,7 +40,8 @@ class KyomiHomeShell extends StatefulWidget {
   State<KyomiHomeShell> createState() => _KyomiHomeShellState();
 }
 
-class _KyomiHomeShellState extends State<KyomiHomeShell> {
+class _KyomiHomeShellState extends State<KyomiHomeShell>
+    with WidgetsBindingObserver {
   final WifiTransferServer _transferServer = WifiTransferServer();
   final GlobalKey<LibraryViewState> _libraryKey = GlobalKey<LibraryViewState>();
   final GlobalKey<SavedWordsViewState> _savedWordsKey =
@@ -52,8 +54,29 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _transferServer.onLibraryChanged.add(_handleServerUpdatedLibrary);
+    unawaited(LibraryRepository.sweepStaleUploadTempDirs());
     unawaited(_maybeAutoStartLanServer());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_transferServer.isRunning) {
+        unawaited(_transferServer.handleAppResumed());
+      } else if (_selectedIndex == 1) {
+        unawaited(_startTransferServerSafely());
+      }
+    }
+  }
+
+  Future<void> _startTransferServerSafely() async {
+    try {
+      await _transferServer.start();
+    } catch (_) {
+      // WifiTransferServer exposes `lastError` for WifiTransferView to render.
+    }
   }
 
   Future<void> _maybeAutoStartLanServer() async {
@@ -61,13 +84,14 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
       final prefs = await SharedPreferences.getInstance();
       final autoStart = prefs.getBool('auto_start_lan_sync') ?? false;
       if (autoStart && !_transferServer.isRunning) {
-        await _transferServer.start();
+        await _startTransferServerSafely();
       }
     } catch (_) {}
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _transferServer.onLibraryChanged.remove(_handleServerUpdatedLibrary);
     _transferServer.stop();
     super.dispose();
@@ -82,8 +106,12 @@ class _KyomiHomeShellState extends State<KyomiHomeShell> {
   void _selectTab(int idx) {
     setState(() => _selectedIndex = idx);
     _transferServer.setViewKeepAwake(idx == 1);
-    if (idx == 1 && !_transferServer.isRunning) {
-      unawaited(_transferServer.start());
+    if (idx == 1) {
+      if (!_transferServer.isRunning) {
+        unawaited(_startTransferServerSafely());
+      } else {
+        unawaited(_transferServer.refreshLanAddresses());
+      }
     }
     if (idx == 0) _libraryKey.currentState?.reload();
     if (idx == 2) _savedWordsKey.currentState?.reload();

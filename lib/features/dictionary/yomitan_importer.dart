@@ -48,17 +48,43 @@ class YomitanImporter {
 
       final db = await AppDatabase.instance();
 
-      // Determine next priority order
-      final maxPrioRows = await db.rawQuery(
-        'SELECT COALESCE(MAX(priority), -1) AS max_p FROM dictionaries',
+      // Deduplicate matching dictionaries so re-sending Yomitan archives from
+      // Kyomi Desktop never creates duplicate dictionary rows in SQLite.
+      final existingSameTitle = await db.query(
+        'dictionaries',
+        where: 'LOWER(title) = LOWER(?)',
+        whereArgs: [title],
+        orderBy: 'priority ASC, id ASC',
       );
-      final nextPriority = ((maxPrioRows.first['max_p'] as int?) ?? -1) + 1;
+      for (final row in existingSameTitle) {
+        final existingRev = (row['revision'] as String? ?? '').trim();
+        final existingTotal = ((row['term_count'] as int?) ?? 0) +
+            ((row['meta_count'] as int?) ?? 0) +
+            ((row['kanji_count'] as int?) ?? 0);
+        if (existingRev == revision && existingTotal > 0) {
+          onProgress?.call(1.0, '$title is already installed!');
+          return InstalledDictionary.fromRow(row);
+        }
+      }
+
+      // Preserve priority & enabled state when replacing an older revision
+      int nextPriority;
+      int initialEnabled = 1;
+      if (existingSameTitle.isNotEmpty) {
+        nextPriority = (existingSameTitle.first['priority'] as int?) ?? 0;
+        initialEnabled = (existingSameTitle.first['enabled'] as int?) ?? 1;
+      } else {
+        final maxPrioRows = await db.rawQuery(
+          'SELECT COALESCE(MAX(priority), -1) AS max_p FROM dictionaries',
+        );
+        nextPriority = ((maxPrioRows.first['max_p'] as int?) ?? -1) + 1;
+      }
 
       final dictId = await db.insert('dictionaries', {
         'title': title,
         'revision': revision,
         'priority': nextPriority,
-        'enabled': 1,
+        'enabled': initialEnabled,
         'term_count': 0,
         'meta_count': 0,
         'kanji_count': 0,
@@ -106,6 +132,14 @@ class YomitanImporter {
           where: 'id = ?',
           whereArgs: [dictId],
         );
+
+        // Remove older superseded revisions of the same dictionary cleanly
+        for (final oldRow in existingSameTitle) {
+          final oldId = oldRow['id'] as int?;
+          if (oldId != null && oldId != dictId) {
+            await db.delete('dictionaries', where: 'id = ?', whereArgs: [oldId]);
+          }
+        }
 
         onProgress?.call(1.0, 'Imported $title!');
         final rows = await db.query(

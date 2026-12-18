@@ -156,9 +156,56 @@ class LibrarySnapshot {
 
 class LibraryRepository {
   static String? _overrideRootPath;
+  static final Set<String> _activeUploadStagingDirs = <String>{};
 
   static void setTestRootPath(String? path) {
     _overrideRootPath = path;
+  }
+
+  static void registerActiveUploadStagingDir(String dirPath) {
+    _activeUploadStagingDirs.add(p.normalize(dirPath).toLowerCase());
+  }
+
+  static void unregisterActiveUploadStagingDir(String dirPath) {
+    _activeUploadStagingDirs.remove(p.normalize(dirPath).toLowerCase());
+  }
+
+  static bool _isActiveUploadStagingDir(String dirPath) =>
+      _activeUploadStagingDirs.contains(p.normalize(dirPath).toLowerCase());
+
+  /// Deletes stale `.upload-*` temp staging directories left behind by crash-interrupted
+  /// transfers while skipping any directory registered for an active upload.
+  static Future<int> sweepStaleUploadTempDirs([Directory? targetDir]) async {
+    int removed = 0;
+
+    Future<void> sweepDir(Directory dir) async {
+      if (!await dir.exists()) return;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is Directory &&
+            p.basename(entity.path).startsWith('.upload-') &&
+            !_isActiveUploadStagingDir(entity.path)) {
+          try {
+            await entity.delete(recursive: true);
+            removed++;
+          } catch (_) {}
+        }
+      }
+    }
+
+    if (targetDir != null) {
+      await sweepDir(targetDir);
+      return removed;
+    }
+
+    final root = await mediaRootDir();
+    await sweepDir(root);
+    await for (final entity in root.list(followLinks: false)) {
+      if (entity is Directory && !p.basename(entity.path).startsWith('.')) {
+        await sweepDir(entity);
+        await cleanupSeriesFolderIfEmpty(entity);
+      }
+    }
+    return removed;
   }
 
   static Future<Directory> mediaRootDir() async {
@@ -236,6 +283,14 @@ class LibraryRepository {
 
     await for (final entity in root.list(followLinks: false)) {
       final base = p.basename(entity.path);
+      if (entity is Directory &&
+          base.startsWith('.upload-') &&
+          !_isActiveUploadStagingDir(entity.path)) {
+        try {
+          await entity.delete(recursive: true);
+        } catch (_) {}
+        continue;
+      }
       if (base.startsWith('.')) continue;
       if (entity is Directory) {
         subDirs.add(entity);
@@ -265,6 +320,7 @@ class LibraryRepository {
 
     for (final dir in subDirs) {
       if (!await dir.exists()) continue;
+      await sweepStaleUploadTempDirs(dir);
       final seriesName = p.basename(dir.path);
       final videos = <File>[];
       final subs = <String>[];
@@ -536,7 +592,8 @@ class LibraryRepository {
         final otherStem =
             EpisodeMatcher.baseStemWithoutTrackSuffixes(baseName).toLowerCase();
         final otherLanguage = EpisodeMatcher.subtitleLanguage(baseName);
-        if (otherStem == targetStem && otherLanguage == 'ja') {
+        if (otherStem == targetStem &&
+            (otherLanguage == 'ja' || otherLanguage == null)) {
           await entity.delete();
         }
       } else if (EpisodeMatcher.isVideoFile(entity.path)) {
@@ -716,6 +773,7 @@ class LibraryRepository {
       }
     }
     if (!hasMedia) {
+      await sweepStaleUploadTempDirs(seriesDir);
       await SeriesMetadataService.deleteSeriesMetadata(seriesDir.path);
       try {
         final remaining = await seriesDir.list(followLinks: false).toList();
@@ -726,19 +784,68 @@ class LibraryRepository {
     }
   }
 
-  static Future<void> deleteEpisode(EpisodeItem episode) async {
-    final vFile = File(episode.videoPath);
-    final parentDir = vFile.parent;
-    if (await vFile.exists()) {
-      await vFile.delete();
+  /// Deletes [videoFile], removes any companion sidecar subtitle files that belong
+  /// solely to that episode (exact stem `.ja.srt`/`.ja.ass`/`.ja.retimed.srt`/`.srt`),
+  /// deletes its `watch_progress` row, and cleans up the series folder if empty.
+  static Future<void> deleteVideoFileAndCompanions(File videoFile) async {
+    final parentDir = videoFile.parent;
+    final videoStem = p.basenameWithoutExtension(videoFile.path).toLowerCase();
+    final videoEp = EpisodeMatcher.extractEpisodeNumber(videoFile.path);
+
+    if (await videoFile.exists()) {
+      await videoFile.delete();
     }
+
+    if (await parentDir.exists()) {
+      // Check remaining videos so we only remove subtitles not paired with another episode
+      final remainingVideos = <File>[];
+      final candidateSubs = <File>[];
+      await for (final entity in parentDir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        if (EpisodeMatcher.isVideoFile(entity.path)) {
+          remainingVideos.add(entity);
+        } else if (EpisodeMatcher.isSubtitleFile(entity.path)) {
+          candidateSubs.add(entity);
+        }
+      }
+      for (final sub in candidateSubs) {
+        final subStem =
+            EpisodeMatcher.baseStemWithoutTrackSuffixes(sub.path).toLowerCase();
+        final sameStem = subStem == videoStem;
+        final sameOnlyEpisode = videoEp != null &&
+            EpisodeMatcher.extractEpisodeNumber(sub.path) != null &&
+            EpisodeMatcher.compatibleEpisodes(videoFile.path, sub.path) &&
+            remainingVideos.every(
+              (other) => !EpisodeMatcher.compatibleEpisodes(other.path, sub.path),
+            );
+        if (sameStem || sameOnlyEpisode) {
+          try {
+            await sub.delete();
+          } catch (_) {}
+        }
+      }
+    }
+
     final db = await AppDatabase.instance();
-    await db.delete(
-      'watch_progress',
-      where: 'video_path = ?',
-      whereArgs: [episode.videoPath],
-    );
+    final seriesName = p.basename(parentDir.path);
+    final relKey = _relativeMediaKey(seriesName, videoFile.path);
+    final rows = await db.query('watch_progress');
+    for (final r in rows) {
+      final vp = r['video_path'] as String;
+      if (vp == videoFile.path ||
+          _relativeMediaKey(p.basename(p.dirname(vp)), vp) == relKey) {
+        await db.delete(
+          'watch_progress',
+          where: 'video_path = ?',
+          whereArgs: [vp],
+        );
+      }
+    }
     await cleanupSeriesFolderIfEmpty(parentDir);
+  }
+
+  static Future<void> deleteEpisode(EpisodeItem episode) async {
+    await deleteVideoFileAndCompanions(File(episode.videoPath));
   }
 
   /// Deletes the entire series directory recursively — wiping all episodes,

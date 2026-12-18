@@ -16,41 +16,35 @@ class WifiTransferView extends StatefulWidget {
 
 class _WifiTransferViewState extends State<WifiTransferView> {
   StreamSubscription<TransferEvent>? _sub;
-  final List<TransferEvent> _recentEvents = [];
-  bool _starting = false;
+  bool _busy = false;
+  String? _actionError;
 
   @override
   void initState() {
     super.initState();
-    _sub = widget.server.events.listen((ev) {
-      if (!mounted) return;
-      setState(() {
-        final idx = _recentEvents.indexWhere((e) => e.fileName == ev.fileName);
-        if (idx >= 0) {
-          _recentEvents[idx] = ev;
-        } else {
-          _recentEvents.insert(0, ev);
-          if (_recentEvents.length > 20) _recentEvents.removeLast();
-        }
-      });
+    widget.server.onStateChanged.add(_handleServerStateChanged);
+    _sub = widget.server.events.listen((_) {
+      if (mounted) setState(() {});
     });
+  }
 
-    if (!widget.server.isRunning) {
-      _toggleServer();
-    } else {
-      widget.server.setViewKeepAwake(true);
-    }
+  void _handleServerStateChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    widget.server.onStateChanged.remove(_handleServerStateChanged);
     widget.server.setViewKeepAwake(false);
     _sub?.cancel();
     super.dispose();
   }
 
   Future<void> _toggleServer() async {
-    setState(() => _starting = true);
+    setState(() {
+      _busy = true;
+      _actionError = null;
+    });
     try {
       if (widget.server.isRunning) {
         widget.server.setViewKeepAwake(false);
@@ -59,20 +53,48 @@ class _WifiTransferViewState extends State<WifiTransferView> {
         widget.server.setViewKeepAwake(true);
         await widget.server.start();
       }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _actionError = e.toString());
+      }
     } finally {
-      if (mounted) setState(() => _starting = false);
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restartServer() async {
+    setState(() {
+      _busy = true;
+      _actionError = null;
+    });
+    try {
+      widget.server.setViewKeepAwake(true);
+      await widget.server.restart();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _actionError = e.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final running = widget.server.isRunning;
+    final starting = _busy || widget.server.isStarting;
     final url = widget.server.activeUrl;
+    final candidateUrls = widget.server.candidateUrls;
+    final alternateUrls =
+        candidateUrls.where((u) => u != url && !u.contains('://127.0.0.1:')).toList();
+    final errorMsg = _actionError ?? widget.server.lastError;
+    final recentEvents = widget.server.recentEvents;
+    final isLoopbackOnly = url != null && url.contains('://127.0.0.1:');
 
     return Scaffold(
       appBar: AppBar(
         title: const Text(
-          'Wi-Fi Browser Transfer',
+          'Wi-Fi Sync & Transfer',
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
       ),
@@ -115,9 +137,11 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                running
-                                    ? 'Local Server Active (Screen Awake)'
-                                    : 'Wi-Fi Server Stopped',
+                                starting
+                                    ? 'Starting Local Server...'
+                                    : running
+                                        ? 'Local Server Active (Screen Awake)'
+                                        : 'Wi-Fi Server Stopped',
                                 style: const TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w700,
@@ -125,7 +149,7 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                               ),
                               const SizedBox(height: 4),
                               const Text(
-                                'Open the address below on your PC browser (on the same Wi-Fi) to drag & drop MKVs, subtitles, and Yomitan .zip dictionaries.',
+                                'Connect from Kyomi Desktop or open the address below in your PC browser on the same Wi-Fi network.',
                                 style: TextStyle(
                                   color: KyomiColors.textSecondary,
                                   fontSize: 13.5,
@@ -134,14 +158,21 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                             ],
                           ),
                         ),
-                        const SizedBox(width: 12),
+                        const SizedBox(width: 8),
+                        if (running)
+                          IconButton(
+                            tooltip: 'Refresh IP & Rebind Socket',
+                            onPressed: starting ? null : _restartServer,
+                            icon: const Icon(Icons.refresh_rounded),
+                          ),
+                        const SizedBox(width: 4),
                         FilledButton.icon(
                           style: FilledButton.styleFrom(
                             backgroundColor: running
                                 ? KyomiColors.danger
                                 : KyomiColors.accent,
                           ),
-                          onPressed: _starting ? null : _toggleServer,
+                          onPressed: starting ? null : _toggleServer,
                           icon: Icon(
                             running
                                 ? Icons.stop_rounded
@@ -151,10 +182,47 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                         ),
                       ],
                     ),
+                    if (errorMsg != null && errorMsg.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0x22EF5350),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0x66EF5350)),
+                        ),
+                        child: Text(
+                          'Server error: $errorMsg',
+                          style: const TextStyle(
+                            color: KyomiColors.danger,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                    ],
                     if (running && url != null) ...[
                       const SizedBox(height: 24),
                       const Divider(color: KyomiColors.borderSubtle),
                       const SizedBox(height: 24),
+                      if (isLoopbackOnly)
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 18),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0x22F59E0B),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0x66F59E0B)),
+                          ),
+                          child: const Text(
+                            'No Wi-Fi LAN IP detected yet. Connect this device to the same Wi-Fi as your PC, then tap Refresh above.',
+                            style: TextStyle(
+                              color: Color(0xFFFCD34D),
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
                       Wrap(
                         spacing: 28,
                         runSpacing: 20,
@@ -176,7 +244,7 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               const Text(
-                                'TYPE IN YOUR PC BROWSER:',
+                                'TYPE IN YOUR PC BROWSER OR KYOMI DESKTOP:',
                                 style: TextStyle(
                                   fontSize: 11,
                                   letterSpacing: 1.2,
@@ -230,9 +298,19 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                                   ],
                                 ),
                               ),
+                              if (alternateUrls.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Other local addresses: ${alternateUrls.join('  •  ')}',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: KyomiColors.textMuted,
+                                  ),
+                                ),
+                              ],
                               const SizedBox(height: 10),
                               const Text(
-                                '• Streams multi-GB MKVs directly to storage\n• Keep Kyomi open while transfers complete',
+                                '• Keep both devices on the same Wi-Fi (disable VPN/AP isolation if blocked)\n• On iPhone/iPad: allow Local Network access in Settings → Kyomi\n• Keep Kyomi open while transfers complete',
                                 style: TextStyle(
                                   fontSize: 12.5,
                                   color: KyomiColors.textSecondary,
@@ -249,7 +327,7 @@ class _WifiTransferViewState extends State<WifiTransferView> {
               ),
             ),
           ),
-          if (_recentEvents.isNotEmpty) ...[
+          if (recentEvents.isNotEmpty) ...[
             const SizedBox(height: 24),
             Center(
               child: ConstrainedBox(
@@ -265,7 +343,7 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    for (final ev in _recentEvents)
+                    for (final ev in recentEvents)
                       Container(
                         margin: const EdgeInsets.only(bottom: 10),
                         padding: const EdgeInsets.all(14),
@@ -292,7 +370,9 @@ class _WifiTransferViewState extends State<WifiTransferView> {
                                       ? 'Failed'
                                       : ev.completed
                                           ? 'Done ✓'
-                                          : '${(ev.progress * 100).round()}%',
+                                          : ev.mbps != null && ev.mbps! > 0.05
+                                              ? '${(ev.progress * 100).round()}% · ${ev.mbps!.toStringAsFixed(1)} MB/s'
+                                              : '${(ev.progress * 100).round()}%',
                                   style: TextStyle(
                                     fontSize: 12.5,
                                     fontWeight: FontWeight.w700,

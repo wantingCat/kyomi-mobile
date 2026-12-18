@@ -21,6 +21,7 @@ class TransferEvent {
   final double progress;
   final bool completed;
   final String? error;
+  final double? mbps;
 
   const TransferEvent({
     required this.fileName,
@@ -28,6 +29,7 @@ class TransferEvent {
     required this.progress,
     this.completed = false,
     this.error,
+    this.mbps,
   });
 }
 
@@ -39,19 +41,47 @@ class WifiTransferServer {
   HttpServer? _server;
   RawDatagramSocket? _udpDiscoverySocket;
   StreamSubscription<RawSocketEvent>? _udpSub;
+  Future<String>? _startFuture;
+  InternetAddress? _lastBindAddress;
+  int? _lastPreferredPort;
+  bool _lastEnableUdpDiscovery = true;
   String? _activeUrl;
+  List<String> _candidateUrls = const [];
+  String? _lastError;
   bool _viewWantsWakelock = false;
   int _activeUploadCount = 0;
   final _activeTargets = <String>{};
+  final List<TransferEvent> _recentEvents = [];
 
   final StreamController<TransferEvent> _eventsController =
       StreamController<TransferEvent>.broadcast();
   final VoidCallbackList onLibraryChanged = VoidCallbackList();
+  final VoidCallbackList onStateChanged = VoidCallbackList();
 
   Stream<TransferEvent> get events => _eventsController.stream;
   bool get isRunning => _server != null;
+  bool get isStarting => _startFuture != null;
   String? get activeUrl => _activeUrl;
+  List<String> get candidateUrls => List.unmodifiable(_candidateUrls);
+  String? get lastError => _lastError;
   int? get activePort => _server?.port;
+  List<TransferEvent> get recentEvents => List.unmodifiable(_recentEvents);
+
+  void _recordEvent(TransferEvent ev) {
+    final idx = _recentEvents.indexWhere((e) => e.fileName == ev.fileName);
+    if (idx >= 0) {
+      _recentEvents[idx] = ev;
+    } else {
+      _recentEvents.insert(0, ev);
+      if (_recentEvents.length > 20) {
+        _recentEvents.removeLast();
+      }
+    }
+    if (!_eventsController.isClosed) {
+      _eventsController.add(ev);
+    }
+    onStateChanged.notify();
+  }
 
   static String get currentPlatformLabel {
     if (Platform.isIOS) return 'ios';
@@ -111,8 +141,43 @@ class WifiTransferServer {
     bool enableUdpDiscovery = true,
     InternetAddress? bindAddress,
   }) async {
-    if (_server != null && _activeUrl != null) return _activeUrl!;
+    if (_server != null && _activeUrl != null) {
+      return _activeUrl!;
+    }
+    if (_startFuture != null) {
+      return _startFuture!;
+    }
 
+    _lastPreferredPort = preferredPort;
+    _lastEnableUdpDiscovery = enableUdpDiscovery;
+    _lastBindAddress = bindAddress;
+    _lastError = null;
+    onStateChanged.notify();
+
+    final future = _startInternal(
+      preferredPort: preferredPort,
+      enableUdpDiscovery: enableUdpDiscovery,
+      bindAddress: bindAddress,
+    );
+    _startFuture = future;
+    try {
+      return await future;
+    } catch (e) {
+      _lastError = e.toString();
+      rethrow;
+    } finally {
+      if (identical(_startFuture, future)) {
+        _startFuture = null;
+      }
+      onStateChanged.notify();
+    }
+  }
+
+  Future<String> _startInternal({
+    int? preferredPort,
+    required bool enableUdpDiscovery,
+    InternetAddress? bindAddress,
+  }) async {
     final handler = buildHandler();
     final addr = bindAddress ?? InternetAddress.anyIPv4;
     final portsToTry = <int>[
@@ -124,7 +189,7 @@ class WifiTransferServer {
     Object? lastErr;
     for (final port in portsToTry) {
       try {
-        bound = await shelf_io.serve(handler, addr, port);
+        bound = await shelf_io.serve(handler, addr, port, shared: true);
         break;
       } on SocketException catch (e) {
         lastErr = e;
@@ -135,16 +200,68 @@ class WifiTransferServer {
     }
     _server = bound;
 
-    final ip = bindAddress == InternetAddress.loopbackIPv4
-        ? '127.0.0.1'
-        : await _resolveLanIp();
-    _activeUrl = 'http://$ip:${_server!.port}';
+    await _refreshLanAddressesInternal(
+      forceLoopback: bindAddress == InternetAddress.loopbackIPv4,
+    );
 
     if (enableUdpDiscovery) {
       await _startUdpDiscovery();
     }
     _refreshWakelock();
     return _activeUrl!;
+  }
+
+  /// Rebinds listening sockets cleanly (critical after iOS/Android background resume
+  /// where the OS silently reclaims POSIX listening sockets) and refreshes LAN IPs.
+  Future<String> restart() async {
+    final preferredPort = _lastPreferredPort;
+    final enableUdp = _lastEnableUdpDiscovery;
+    final bindAddr = _lastBindAddress;
+    await stop();
+    return start(
+      preferredPort: preferredPort,
+      enableUdpDiscovery: enableUdp,
+      bindAddress: bindAddr,
+    );
+  }
+
+  /// Called when the app returns to the foreground. Rebinds sockets if the server
+  /// was running (and no upload is actively streaming) so iOS/Android never stay
+  /// stuck on dead backgrounded sockets or stale IPs.
+  Future<void> handleAppResumed() async {
+    if (!isRunning || _startFuture != null) return;
+    if (_activeUploadCount > 0) {
+      await refreshLanAddresses();
+      return;
+    }
+    try {
+      await restart();
+    } catch (_) {}
+  }
+
+  Future<String?> refreshLanAddresses() async {
+    if (_server == null) return null;
+    await _refreshLanAddressesInternal(
+      forceLoopback: _lastBindAddress == InternetAddress.loopbackIPv4,
+    );
+    _sendLanAnnouncementProbe();
+    onStateChanged.notify();
+    return _activeUrl;
+  }
+
+  Future<void> _refreshLanAddressesInternal({bool forceLoopback = false}) async {
+    final port = _server?.port;
+    if (port == null) return;
+    if (forceLoopback) {
+      _candidateUrls = ['http://127.0.0.1:$port'];
+      _activeUrl = _candidateUrls.first;
+      return;
+    }
+    final ips = await _resolveLanIps();
+    _candidateUrls = [for (final ip in ips) 'http://$ip:$port'];
+    _activeUrl = _candidateUrls.isNotEmpty
+        ? _candidateUrls.first
+        : 'http://127.0.0.1:$port';
   }
 
   Future<void> _startUdpDiscovery() async {
@@ -154,28 +271,98 @@ class WifiTransferServer {
         InternetAddress.anyIPv4,
         udpDiscoveryPort,
         reuseAddress: true,
+        reusePort: !Platform.isWindows,
       );
+      try {
+        udp.broadcastEnabled = true;
+      } catch (_) {}
       _udpDiscoverySocket = udp;
       _udpSub = udp.listen((event) {
         if (event != RawSocketEvent.read) return;
         final dg = udp.receive();
-        if (dg == null || _activeUrl == null) return;
+        if (dg == null || _server == null) return;
         final msg = utf8.decode(dg.data, allowMalformed: true).trim();
         if (msg.startsWith('KYOMI_DISCOVER')) {
+          final replyUrl = _bestUrlForPeer(dg.address.address);
           final reply = jsonEncode({
             'app': 'Kyomi',
             'protocolVersion': protocolVersion,
             'platform': currentPlatformLabel,
             'deviceName': currentDeviceName,
-            'url': _activeUrl,
+            if (replyUrl != null) 'url': replyUrl,
+            'port': _server!.port,
           });
           try {
             udp.send(utf8.encode(reply), dg.address, dg.port);
           } catch (_) {}
+          if (replyUrl == null) {
+            unawaited(refreshLanAddresses());
+          }
         }
       });
+      // Send a single outgoing LAN UDP broadcast on startup so iOS 14+ immediately
+      // triggers the native Local Network permission dialog instead of silently
+      // dropping incoming HTTP (:8080) and UDP (:48888) packets.
+      _sendLanAnnouncementProbe();
     } catch (_) {
       // Best-effort UDP bind — HTTP server continues even if port 48888 is busy
+    }
+  }
+
+  String? _bestUrlForPeer(String peerIp) {
+    final nonLoopback = _candidateUrls
+        .where((u) => !u.contains('://127.0.0.1:'))
+        .toList();
+    if (nonLoopback.isEmpty) return null;
+    final peerParts = peerIp.split('.');
+    if (peerParts.length == 4) {
+      final subnetPrefix =
+          'http://${peerParts[0]}.${peerParts[1]}.${peerParts[2]}.';
+      for (final u in nonLoopback) {
+        if (u.startsWith(subnetPrefix)) return u;
+      }
+    }
+    return nonLoopback.first;
+  }
+
+  void _sendLanAnnouncementProbe() {
+    final udp = _udpDiscoverySocket;
+    final port = _server?.port;
+    if (udp == null || port == null) return;
+    if (_lastBindAddress == InternetAddress.loopbackIPv4) return;
+
+    final primaryUrl = _bestUrlForPeer('');
+    final announceBytes = utf8.encode(
+      jsonEncode({
+        'app': 'Kyomi',
+        'event': 'announce',
+        'protocolVersion': protocolVersion,
+        'platform': currentPlatformLabel,
+        'deviceName': currentDeviceName,
+        if (primaryUrl != null) 'url': primaryUrl,
+        'port': port,
+      }),
+    );
+    try {
+      udp.send(
+        announceBytes,
+        InternetAddress('255.255.255.255'),
+        udpDiscoveryPort,
+      );
+    } catch (_) {}
+
+    if (primaryUrl != null) {
+      final host = Uri.tryParse(primaryUrl)?.host;
+      final parts = host?.split('.');
+      if (parts != null && parts.length == 4) {
+        try {
+          udp.send(
+            announceBytes,
+            InternetAddress('${parts[0]}.${parts[1]}.${parts[2]}.255'),
+            udpDiscoveryPort,
+          );
+        } catch (_) {}
+      }
     }
   }
 
@@ -193,18 +380,145 @@ class WifiTransferServer {
     await _server?.close(force: true);
     _server = null;
     _activeUrl = null;
+    _candidateUrls = const [];
     _activeUploadCount = 0;
     _refreshWakelock();
+    onStateChanged.notify();
   }
 
-  Future<String> _resolveLanIp() async {
+  static bool isPrivateLanIpv4(String ip) {
+    final parts = ip.trim().split('.');
+    if (parts.length != 4) return false;
+    final octets = <int>[];
+    for (final part in parts) {
+      final v = int.tryParse(part);
+      if (v == null || v < 0 || v > 255) return false;
+      octets.add(v);
+    }
+    final a = octets[0];
+    final b = octets[1];
+    if (a == 192 && b == 168) return true;
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
+  static bool _isValidNonLoopbackIpv4(String ip) {
+    final parts = ip.trim().split('.');
+    if (parts.length != 4) return false;
+    final octets = <int>[];
+    for (final part in parts) {
+      final v = int.tryParse(part);
+      if (v == null || v < 0 || v > 255) return false;
+      octets.add(v);
+    }
+    final a = octets[0];
+    final b = octets[1];
+    if (a == 0 || a == 127 || a >= 224) return false;
+    if (a == 169 && b == 254) return false; // Link-local (APIPA/AWDL)
+    return true;
+  }
+
+  static int _scoreLanInterface(String interfaceName, String ip) {
+    final name = interfaceName.toLowerCase();
+    int score = 0;
+
+    final isPreferredWifiOrLan = name == 'en0' ||
+        name == 'en1' ||
+        name.startsWith('wlan') ||
+        name.startsWith('swlan') ||
+        name.startsWith('ap') ||
+        name.contains('wi-fi') ||
+        name.contains('wifi') ||
+        name.startsWith('eth');
+
+    final isCellularOrVirtual = name.startsWith('pdp_ip') ||
+        name.startsWith('rmnet') ||
+        name.startsWith('r_rmnet') ||
+        name.startsWith('ccmni') ||
+        name.startsWith('utun') ||
+        name.startsWith('tun') ||
+        name.startsWith('tap') ||
+        name.startsWith('ppp') ||
+        name.startsWith('wg') ||
+        name.startsWith('tailscale') ||
+        name.startsWith('ipsec') ||
+        name.startsWith('awdl') ||
+        name.startsWith('llw') ||
+        name.startsWith('anpi') ||
+        name.startsWith('lo') ||
+        name.startsWith('dummy') ||
+        name.startsWith('docker') ||
+        name.startsWith('veth') ||
+        name.startsWith('virbr') ||
+        name.contains('vethernet') ||
+        name.contains('wsl') ||
+        name.contains('hyper-v');
+
+    if (isPreferredWifiOrLan) score += 100;
+    if (isCellularOrVirtual) score -= 200;
+
+    if (ip.startsWith('192.168.')) {
+      score += 40;
+    } else if (isPrivateLanIpv4(ip)) {
+      score += 25;
+    } else if (ip.startsWith('100.')) {
+      score -= 80; // CGNAT / Tailscale
+    } else {
+      score -= 120; // Public / cellular routable IP
+    }
+
+    return score;
+  }
+
+  /// Ranks IPv4 interface addresses so Wi-Fi/LAN (`en0`/`wlan0`, RFC1918) always
+  /// wins over cellular (`pdp_ip0`/`rmnet_data0`), VPN (`utun0`/`tun0`), AirDrop
+  /// (`awdl0`), link-local (`169.254.x.x`), and public cellular IPs (`172.56.x.x`).
+  static List<String> rankLanIpv4Candidates(
+    List<({String interfaceName, String address})> candidates, {
+    String? wifiPluginIp,
+  }) {
+    final scored = <String, int>{};
+
+    for (final c in candidates) {
+      final ip = c.address.trim();
+      if (!_isValidNonLoopbackIpv4(ip)) continue;
+      final score = _scoreLanInterface(c.interfaceName, ip);
+      final prev = scored[ip];
+      if (prev == null || score > prev) {
+        scored[ip] = score;
+      }
+    }
+
+    if (wifiPluginIp != null) {
+      final clean = wifiPluginIp.trim();
+      if (_isValidNonLoopbackIpv4(clean)) {
+        final boost = isPrivateLanIpv4(clean) ? 160 : 50;
+        final prev = scored[clean];
+        if (prev == null || boost > prev) {
+          scored[clean] = boost;
+        }
+      }
+    }
+
+    final sorted = scored.entries.toList()
+      ..sort((a, b) {
+        final cmp = b.value.compareTo(a.value);
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+    return sorted.map((e) => e.key).toList();
+  }
+
+  Future<List<String>> _resolveLanIps() async {
+    String? wifiIp;
     try {
-      final wifiIp = await NetworkInfo().getWifiIP();
-      if (wifiIp != null && wifiIp.isNotEmpty && wifiIp != '0.0.0.0') {
-        return wifiIp;
+      final raw = await NetworkInfo().getWifiIP();
+      if (raw != null && raw.trim().isNotEmpty && raw.trim() != '0.0.0.0') {
+        wifiIp = raw.trim();
       }
     } catch (_) {}
 
+    final rawCandidates = <({String interfaceName, String address})>[];
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
@@ -212,20 +526,15 @@ class WifiTransferServer {
       );
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
-          if (!addr.isLoopback &&
-              (addr.address.startsWith('192.168.') ||
-                  addr.address.startsWith('10.') ||
-                  addr.address.startsWith('172.'))) {
-            return addr.address;
+          if (!addr.isLoopback) {
+            rawCandidates.add((interfaceName: iface.name, address: addr.address));
           }
         }
       }
-      if (interfaces.isNotEmpty && interfaces.first.addresses.isNotEmpty) {
-        return interfaces.first.addresses.first.address;
-      }
     } catch (_) {}
 
-    return '127.0.0.1';
+    final ranked = rankLanIpv4Candidates(rawCandidates, wifiPluginIp: wifiIp);
+    return ranked.isEmpty ? const ['127.0.0.1'] : ranked;
   }
 
   Future<Response> _handleStatusJson(Request req) async {
@@ -392,20 +701,37 @@ class WifiTransferServer {
 
     try {
       staging = await seriesDir.createTemp('.upload-');
+      LibraryRepository.registerActiveUploadStagingDir(staging.path);
       final tempFile = File(p.join(staging.path, 'data.part'));
+      final startedAt = DateTime.now().millisecondsSinceEpoch;
+      var lastEmitAt = 0;
+      _recordEvent(
+        TransferEvent(
+          fileName: safeFileName,
+          targetLabel: seriesParam,
+          progress: 0.0,
+        ),
+      );
       final sink = await tempFile.open(mode: FileMode.write);
       try {
         await for (final chunk in req.read()) {
           await sink.writeFrom(chunk);
           received += chunk.length;
           if (contentLength > 0) {
-            _eventsController.add(
-              TransferEvent(
-                fileName: safeFileName,
-                targetLabel: seriesParam,
-                progress: (received / contentLength).clamp(0.0, 0.99),
-              ),
-            );
+            final now = DateTime.now().millisecondsSinceEpoch;
+            if (now - lastEmitAt >= 100 || received >= contentLength) {
+              lastEmitAt = now;
+              final elapsedSec = ((now - startedAt) / 1000.0).clamp(0.05, 1e9);
+              final mbps = received / (1024 * 1024) / elapsedSec;
+              _recordEvent(
+                TransferEvent(
+                  fileName: safeFileName,
+                  targetLabel: seriesParam,
+                  progress: (received / contentLength).clamp(0.0, 0.99),
+                  mbps: mbps,
+                ),
+              );
+            }
           }
         }
         await sink.flush();
@@ -427,7 +753,7 @@ class WifiTransferServer {
         );
       }
 
-      _eventsController.add(
+      _recordEvent(
         TransferEvent(
           fileName: safeFileName,
           targetLabel: seriesParam,
@@ -450,7 +776,7 @@ class WifiTransferServer {
       final message = installed
           ? 'Subtitle saved, but old subtitle settings could not be cleared. $e'
           : 'Upload failed. $e';
-      _eventsController.add(
+      _recordEvent(
         TransferEvent(
           fileName: safeFileName,
           targetLabel: seriesParam,
@@ -467,6 +793,10 @@ class WifiTransferServer {
         await staging?.delete(recursive: true);
       } on FileSystemException catch (e) {
         stderr.writeln('Could not remove upload staging directory: $e');
+      } finally {
+        if (staging != null) {
+          LibraryRepository.unregisterActiveUploadStagingDir(staging.path);
+        }
       }
       _activeUploadCount = (_activeUploadCount - 1).clamp(0, 999);
       _refreshWakelock();
@@ -476,6 +806,11 @@ class WifiTransferServer {
   Future<Response> _handleDictionaryUpload(Request req) async {
     final rawName = req.url.queryParameters['filename'] ?? 'dictionary.zip';
     final safeName = p.basename(rawName);
+    final dictLockKey = 'dict:${safeName.toLowerCase()}';
+    if (!_activeTargets.add(dictLockKey)) {
+      return Response(409, body: 'This dictionary is already being imported.');
+    }
+
     final tmpDir = await getTemporaryDirectory();
     final tmpZip = File(
       p.join(
@@ -483,32 +818,71 @@ class WifiTransferServer {
         'dict_${DateTime.now().millisecondsSinceEpoch}_$safeName',
       ),
     );
+    final contentLength =
+        int.tryParse(req.headers['content-length'] ?? '') ?? 0;
+    int received = 0;
 
     _activeUploadCount++;
     _refreshWakelock();
 
-    final sink = tmpZip.openWrite();
     try {
-      await for (final chunk in req.read()) {
-        sink.add(chunk);
+      final startedAt = DateTime.now().millisecondsSinceEpoch;
+      var lastEmitAt = 0;
+      _recordEvent(
+        TransferEvent(
+          fileName: safeName,
+          targetLabel: 'Receiving dictionary archive...',
+          progress: 0.0,
+        ),
+      );
+
+      final sink = await tmpZip.open(mode: FileMode.write);
+      try {
+        await for (final chunk in req.read()) {
+          await sink.writeFrom(chunk);
+          received += chunk.length;
+          if (contentLength > 0) {
+            final now = DateTime.now().millisecondsSinceEpoch;
+            if (now - lastEmitAt >= 100 || received >= contentLength) {
+              lastEmitAt = now;
+              final elapsedSec = ((now - startedAt) / 1000.0).clamp(0.05, 1e9);
+              final mbps = received / (1024 * 1024) / elapsedSec;
+              _recordEvent(
+                TransferEvent(
+                  fileName: safeName,
+                  targetLabel: 'Receiving dictionary archive...',
+                  progress: ((received / contentLength) * 0.25).clamp(0.0, 0.25),
+                  mbps: mbps,
+                ),
+              );
+            }
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
       }
-      await sink.flush();
-      await sink.close();
+
+      if (received == 0 ||
+          (req.headers.containsKey('content-length') &&
+              received != contentLength)) {
+        throw const FormatException('Incomplete dictionary upload. Please retry.');
+      }
 
       final imported = await YomitanImporter.importZipFile(
         tmpZip,
         onProgress: (prog, status) {
-          _eventsController.add(
+          _recordEvent(
             TransferEvent(
               fileName: safeName,
               targetLabel: status,
-              progress: prog,
+              progress: (0.25 + prog * 0.75).clamp(0.25, 0.99),
             ),
           );
         },
       );
 
-      _eventsController.add(
+      _recordEvent(
         TransferEvent(
           fileName: imported.title,
           targetLabel: 'Yomitan Dictionary Ready',
@@ -527,8 +901,7 @@ class WifiTransferServer {
         headers: {'content-type': 'application/json; charset=utf-8'},
       );
     } catch (e) {
-      await sink.close();
-      _eventsController.add(
+      _recordEvent(
         TransferEvent(
           fileName: safeName,
           targetLabel: 'Dictionary Import Failed',
@@ -536,8 +909,11 @@ class WifiTransferServer {
           error: e.toString(),
         ),
       );
-      return Response.internalServerError(body: e.toString());
+      return e is FormatException
+          ? Response.badRequest(body: e.toString())
+          : Response.internalServerError(body: e.toString());
     } finally {
+      _activeTargets.remove(dictLockKey);
       _activeUploadCount = (_activeUploadCount - 1).clamp(0, 999);
       _refreshWakelock();
       if (await tmpZip.exists()) {
@@ -558,11 +934,13 @@ class WifiTransferServer {
     }
     final f = File(normalizedTarget);
     final parentDir = f.parent;
-    if (await f.exists()) {
+    if (EpisodeMatcher.isVideoFile(normalizedTarget)) {
+      await LibraryRepository.deleteVideoFileAndCompanions(f);
+    } else if (await f.exists()) {
       await f.delete();
-    }
-    if (parentDir.path != mediaRoot.path) {
-      await LibraryRepository.cleanupSeriesFolderIfEmpty(parentDir);
+      if (parentDir.path != mediaRoot.path) {
+        await LibraryRepository.cleanupSeriesFolderIfEmpty(parentDir);
+      }
     }
     onLibraryChanged.notify();
     return Response.ok(
