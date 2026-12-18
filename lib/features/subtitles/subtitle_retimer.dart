@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'mkv_subtitle_extractor.dart';
 import 'subtitle_models.dart';
@@ -10,6 +11,28 @@ import 'subtitle_models.dart';
 /// Handles both global constant offsets AND mid-episode commercial break splits,
 /// while refusing to corrupt already-synced or sparse sign-only tracks.
 class SubtitleRetimer {
+  static const int _minScore = -1 << 50;
+
+  /// Runs [alignToReference] on a background isolate so large subtitle files
+  /// never block Flutter's UI thread.
+  static Future<RetimeSummary> alignToReferenceInIsolate({
+    required List<SubtitleCue> targetCues,
+    required List<SubtitleCue> referenceCues,
+    int maxSearchShiftMs = 35000,
+    double splitPenaltyMs = 9500,
+  }) {
+    final targetCopy = List<SubtitleCue>.of(targetCues);
+    final refCopy = List<SubtitleCue>.of(referenceCues);
+    return Isolate.run(
+      () => alignToReference(
+        targetCues: targetCopy,
+        referenceCues: refCopy,
+        maxSearchShiftMs: maxSearchShiftMs,
+        splitPenaltyMs: splitPenaltyMs,
+      ),
+    );
+  }
+
   // Keep integer scoring, tie breaks and confidence checks in sync with
   // src-tauri/src/subtitles/alignment.rs. Both suites use retiming.json.
   static RetimeSummary alignToReference({
@@ -37,32 +60,43 @@ class SubtitleRetimer {
       return unchanged();
     }
 
-    final offsets = _candidates(target, ref, maxSearchShiftMs);
-    if (offsets.isEmpty) return unchanged();
+    final cand = _candidates(target, ref, maxSearchShiftMs);
+    if (cand.offsets.isEmpty) return unchanged();
     int globalScore(int offset) =>
         target.fold<int>(0, (sum, cue) => sum + _score(cue, offset, ref));
     final baseline = globalScore(0);
     var best = 0;
-    var bestScore = baseline;
-    for (var i = 1; i < offsets.length; i++) {
-      final base = offsets[i];
-      var peak = -1;
-      for (var off = base - 150; off <= base + 150; off += 10) {
+    var bestScore = _minScore;
+    final refined = <int>[];
+    for (var i = 0; i < cand.offsets.length; i++) {
+      final base = cand.offsets[i];
+      final isExactZeroBaseline =
+          cand.appendedZero && i == cand.offsets.length - 1;
+      final radius = isExactZeroBaseline ? 0 : 150;
+      var bestOff = base;
+      var peak = _minScore;
+      for (var off = base - radius; off <= base + radius; off += 10) {
         if (off.abs() > maxSearchShiftMs) continue;
         final score = globalScore(off);
-        if (score > peak) {
-          offsets[i] = off;
+        if (score > peak || (score == peak && off.abs() < bestOff.abs())) {
+          bestOff = off;
           peak = score;
         }
       }
+      if (!refined.contains(bestOff)) {
+        refined.add(bestOff);
+      }
       if (peak > bestScore ||
-          (peak == bestScore && offsets[i].abs() < best.abs())) {
+          (peak == bestScore && bestOff.abs() < best.abs())) {
         bestScore = peak;
-        best = offsets[i];
+        best = bestOff;
       }
     }
+    if (!refined.contains(0)) {
+      refined.add(0);
+    }
 
-    final shifts = _fit(target, ref, offsets, best, splitPenaltyMs.round());
+    final shifts = _fit(target, ref, refined, best, splitPenaltyMs.round());
     var score = 0;
     var hits = 0;
     for (var i = 0; i < target.length; i++) {
@@ -88,19 +122,25 @@ class SubtitleRetimer {
             .add((start: i == 0 ? 0 : target[i].startMs, offset: shifts[i]));
       }
     }
-    int mapTime(int ms) {
-      final segment = segments.lastWhere((s) => s.start <= ms,
-          orElse: () => segments.first);
-      return math.max(0, ms + segment.offset);
+    int offsetAt(int ms) {
+      final segment = segments.lastWhere(
+        (s) => s.start <= ms,
+        orElse: () => segments.first,
+      );
+      return segment.offset;
     }
 
     return RetimeSummary(
       retimedCues: targetCues.map((cue) {
-        final start = mapTime(cue.startMs);
+        final offset = offsetAt(cue.startMs);
+        final start = math.max<int>(0, cue.startMs + offset);
+        final end = math.max<int>(
+          cue.endMs + offset,
+          start + math.min<int>(100, cue.durationMs),
+        );
         return cue.copyWithTiming(
           startMs: start,
-          endMs: math.max(
-              mapTime(cue.endMs), start + math.min(100, cue.durationMs)),
+          endMs: end,
         );
       }).toList(),
       segmentsCount: segments.length,
@@ -124,7 +164,9 @@ class SubtitleRetimer {
     for (final cue in sorted) {
       if (result.isNotEmpty &&
           cue.startMs - result.last.startMs < 40 &&
-          (cue.endMs - result.last.endMs).abs() < 40) continue;
+          (cue.endMs - result.last.endMs).abs() < 40) {
+        continue;
+      }
       result.add(cue);
     }
     return result;
@@ -163,7 +205,7 @@ class SubtitleRetimer {
     return best;
   }
 
-  static List<int> _candidates(
+  static ({List<int> offsets, bool appendedZero}) _candidates(
       List<SubtitleCue> target, List<SubtitleCue> ref, int limit) {
     final histogram = <int, int>{};
     for (final t in target) {
@@ -181,7 +223,7 @@ class SubtitleRetimer {
         }
       }
     }
-    if (histogram.isEmpty) return [];
+    if (histogram.isEmpty) return (offsets: const [], appendedZero: false);
     final ranked = histogram.keys.toList()
       ..sort((a, b) {
         final score = histogram[b]!.compareTo(histogram[a]!);
@@ -189,12 +231,18 @@ class SubtitleRetimer {
         final distance = a.abs().compareTo(b.abs());
         return distance != 0 ? distance : a.compareTo(b);
       });
-    final result = [0];
+    // Pick up to 9 distinct histogram peaks FIRST, then append 0ms as an
+    // unshifted baseline so small offsets in (-350ms, +350ms) aren't blocked.
+    final result = <int>[];
     for (final offset in ranked) {
       if (result.every((v) => (v - offset).abs() >= 350)) result.add(offset);
-      if (result.length == 10) break;
+      if (result.length == 9) break;
     }
-    return result;
+    final appendedZero = !result.contains(0);
+    if (appendedZero) {
+      result.add(0);
+    }
+    return (offsets: result, appendedZero: appendedZero);
   }
 
   // Penalize changing offset between adjacent lines. Backtrack the best path
