@@ -46,17 +46,19 @@ class AppDatabase {
         await _createPlaybackSettings(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 3) await _createPlaybackSettings(db);
         if (oldVersion < 2) {
           await _createV2Tables(db);
+        }
+        if (oldVersion < 3) {
+          await _createPlaybackSettings(db);
         }
       },
     );
     return _instance!;
   }
 
-  static Future<void> _createPlaybackSettings(Database db) async {
-    await db.execute('''CREATE TABLE playback_settings (
+  static Future<void> _createPlaybackSettings(DatabaseExecutor db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS playback_settings (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       threshold INTEGER NOT NULL CHECK (threshold BETWEEN 50 AND 100),
       resume INTEGER NOT NULL CHECK (resume IN (0, 1))

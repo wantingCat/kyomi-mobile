@@ -368,9 +368,13 @@ class AniListSyncService {
             if (parsed is! Map) continue;
             final ml = parsed['data']?['MediaList'];
             final errors = parsed['errors'];
-            if (ml is Map && ml['progress'] is int && ml['status'] is String) {
+            final rawProgress = ml is Map ? ml['progress'] : null;
+            if (ml is Map &&
+                (rawProgress == null || rawProgress is int) &&
+                ml['status'] is String) {
               if (errors is List && errors.isNotEmpty) continue;
-              existingMediaList = Map<String, dynamic>.from(ml);
+              existingMediaList = Map<String, dynamic>.from(ml)
+                ..['progress'] = (rawProgress as int?) ?? 0;
             } else {
               // Only a confirmed missing entry is safe to create.
               final missing = ml == null &&
