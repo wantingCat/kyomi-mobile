@@ -199,6 +199,7 @@ class LibraryViewState extends State<LibraryView> {
         builder: (_) => VideoPlayerScreen(
           episode: ep,
           availableSeriesSubtitles: folder.allSubtitlePaths,
+          singleVideoFolder: folder.episodes.length == 1,
         ),
       ),
     );

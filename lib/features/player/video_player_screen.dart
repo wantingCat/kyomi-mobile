@@ -28,12 +28,53 @@ part 'video_player_settings.dart';
 class VideoPlayerScreen extends StatefulWidget {
   final EpisodeItem episode;
   final List<String> availableSeriesSubtitles;
+  final bool? singleVideoFolder;
 
   const VideoPlayerScreen({
     super.key,
     required this.episode,
     this.availableSeriesSubtitles = const [],
+    this.singleVideoFolder,
   });
+
+  /// Resolves the original non-retimed subtitle path for Undo Retime,
+  /// passing `singleVideo: true` when the folder contains only one video so
+  /// differently-named movie subtitles still pair cleanly.
+  static String? findOriginalNonRetimedSubtitle({
+    required String videoPath,
+    required List<String> availableSeriesSubtitles,
+    String? preRetimeOriginalSubPath,
+    bool? singleVideoFolder,
+  }) {
+    if (preRetimeOriginalSubPath != null &&
+        !preRetimeOriginalSubPath.toLowerCase().endsWith('.retimed.srt')) {
+      return preRetimeOriginalSubPath;
+    }
+    final nonRetimed = availableSeriesSubtitles
+        .where((s) => !s.toLowerCase().endsWith('.retimed.srt'))
+        .toList();
+    bool isSingleVideo = singleVideoFolder ?? false;
+    if (singleVideoFolder == null) {
+      try {
+        final parent = Directory(p.dirname(videoPath));
+        if (parent.existsSync()) {
+          int videoCount = 0;
+          for (final entity in parent.listSync(followLinks: false)) {
+            if (entity is File && EpisodeMatcher.isVideoFile(entity.path)) {
+              videoCount++;
+              if (videoCount > 1) break;
+            }
+          }
+          isSingleVideo = videoCount == 1;
+        }
+      } catch (_) {}
+    }
+    return EpisodeMatcher.matchSubtitlesForVideo(
+      videoPath,
+      nonRetimed,
+      singleVideo: isSingleVideo,
+    ).primarySubtitle;
+  }
 
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();

@@ -371,6 +371,7 @@ extension _PlayerSettings on _VideoPlayerScreenState {
                     const SizedBox(height: 10),
                     Wrap(
                       spacing: 8,
+                      runSpacing: 8,
                       children: [
                         for (final rate in [0.75, 0.85, 0.9, 1.0, 1.15, 1.25, 1.5, 2.0])
                           ChoiceChip(

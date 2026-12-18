@@ -69,6 +69,7 @@ class _SeriesDetailScreenState extends State<SeriesDetailScreen> {
         builder: (_) => VideoPlayerScreen(
           episode: ep,
           availableSeriesSubtitles: _folder.allSubtitlePaths,
+          singleVideoFolder: _folder.episodes.length == 1,
         ),
       ),
     );

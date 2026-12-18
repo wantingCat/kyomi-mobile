@@ -10,17 +10,12 @@ extension _SubtitleTools on _VideoPlayerScreenState {
   }
 
   String? _findOriginalNonRetimedSubPath() {
-    if (_preRetimeOriginalSubPath != null &&
-        !_preRetimeOriginalSubPath!.toLowerCase().endsWith('.retimed.srt')) {
-      return _preRetimeOriginalSubPath;
-    }
-    final nonRetimed = widget.availableSeriesSubtitles
-        .where((s) => !s.toLowerCase().endsWith('.retimed.srt'))
-        .toList();
-    return EpisodeMatcher.matchSubtitlesForVideo(
-      widget.episode.videoPath,
-      nonRetimed,
-    ).primarySubtitle;
+    return VideoPlayerScreen.findOriginalNonRetimedSubtitle(
+      videoPath: widget.episode.videoPath,
+      availableSeriesSubtitles: widget.availableSeriesSubtitles,
+      preRetimeOriginalSubPath: _preRetimeOriginalSubPath,
+      singleVideoFolder: widget.singleVideoFolder,
+    );
   }
 
   bool get _canUndoRetime =>
@@ -42,7 +37,6 @@ extension _SubtitleTools on _VideoPlayerScreenState {
     }
 
     _updateUi(() => _retiming = true);
-    await Future<void>.delayed(const Duration(milliseconds: 16));
 
     final originalPath = (_activePrimarySubPath != null &&
             !_activePrimarySubPath!.toLowerCase().endsWith('.retimed.srt'))
@@ -68,10 +62,11 @@ extension _SubtitleTools on _VideoPlayerScreenState {
       } catch (_) {}
     }
 
-    final summary = SubtitleRetimer.alignToReference(
+    final summary = await SubtitleRetimer.alignToReferenceInIsolate(
       targetCues: sourceCues,
       referenceCues: _secondaryCues,
     );
+    if (!mounted) return;
 
     if (!summary.applied) {
       // If a stale .ja.retimed.srt was active from a prior run, clean it up and restore original!
